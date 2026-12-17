@@ -53,8 +53,8 @@ class ParliamentVoteDiscoverySource(SnapshotSource):
         if len(meeting_ids) > self.max_meetings:
             raise SourceError("Stortinget discovery window exceeds max_meetings")
 
-        # A case can be listed under different agenda wording in different
-        # meetings. Its official case ID, not that presentation title, is the
+        # A case can be listed under different agenda wording within or
+        # across meetings. Its official case ID, not that presentation title, is the
         # identity. Preserve all observed variants instead of guessing which
         # wording is authoritative; voting outcomes remain strictly validated.
         case_titles = {}
@@ -202,8 +202,8 @@ def _agenda(source, meeting_id):
             raise SourceError("Stortinget agenda case ID is invalid")
         title = _text(row, "dagsordensak_tekst")
         result.append((int(identifier), title))
-    if len(result) != len({case for case, _ in result}):
-        raise SourceError("Stortinget agenda repeats a case")
+    # Agenda rows describe occurrences, not unique cases. The caller groups
+    # validated rows by case ID before any voting request.
     return result
 
 
