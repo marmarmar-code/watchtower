@@ -106,6 +106,20 @@ class ParliamentVoteDiscoveryTests(unittest.TestCase):
         self.assertEqual("Alternativ tittel | Første tittel", rows[0]["case_titles"])
         self.assertTrue(rows[0]["fields"]["adopted"])
 
+    def test_repeated_case_in_one_agenda_queries_votes_once(self):
+        entries = ((100, "Sak B"), (100, "Sak A"), (100, "Sak A"))
+        item = source([sessions(), meetings(), agenda(cases=entries), votes()], max_cases=1)
+        rows = item.read_records()
+        self.assertEqual(1, len(rows))
+        self.assertEqual([100], rows[0]["case_ids"])
+        self.assertEqual("Sak A | Sak B", rows[0]["case_titles"])
+        self.assertEqual(4, item.get.call_count)
+
+    def test_repeated_agenda_case_still_validates_every_title(self):
+        entries = ((100, "Sak A"), (100, ""))
+        with self.assertRaises(SourceError):
+            source([sessions(), meetings(), agenda(cases=entries)]).read_records()
+
     def test_conflicting_shared_vote_fails(self):
         item = source([sessions(), meetings(), agenda(cases=((100, "A"), (101, "B"))),
                        votes(100), votes(101, adopted="false")])
