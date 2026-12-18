@@ -12,6 +12,7 @@ from .common import SourceError
 URL = 'https://digital-strategy.ec.europa.eu/en/policies/list-designated-vlops-and-vloses'
 TITLE = 'Supervision of the designated very large online platforms and search engines under DSA'
 PROVIDER = 'Main establishment of the provider in the EU'
+REPRESENTATIVE = 'Legal representative in the EU'
 LABELS = ['Designated service', 'Type of service under DSA', 'Average monthly active users in millions*',
           'Digital Services Coordinator as of 17 February 2024', 'DSA enforcement actions']
 LINK_HOSTS = {'digital-strategy.ec.europa.eu', 'ec.europa.eu', 'eur-lex.europa.eu'}
@@ -74,7 +75,7 @@ class DsaSupervisionSource(SnapshotSource):
         containers=main.find_all('div',class_='ecl-container',recursive=False)
         if not containers or len(containers)>self.max_services: raise SourceError('DSA service count is empty or excessive')
         if len(main.find_all('div',class_='ecl-container'))!=len(containers): raise SourceError('DSA nested service structure changed')
-        provider=None; anchor=None; records=[]; keys=set(); provider_anchors=set()
+        provider=None; anchor=None; records=[]; keys=set(); anchors=set(); layout=None
         for container in containers:
             rows=container.find_all('div',class_='ecl-row',recursive=False)
             if len(rows)!=6: raise SourceError('DSA labelled service row count changed')
@@ -83,17 +84,39 @@ class DsaSupervisionSource(SnapshotSource):
                 cols=row.find_all('div',recursive=False)
                 if len(cols)!=2: raise SourceError('DSA label/value column structure changed')
                 labels.append(text(cols[0])); values.append(cols[1])
-            if labels[1:]!=LABELS: raise SourceError('DSA service labels changed')
-            if labels[0]==PROVIDER:
-                hs=[h for h in values[0].find_all('h2') if text(h)]
-                if len(hs)!=1: raise SourceError('DSA provider heading is missing or ambiguous')
-                provider=text(hs[0]); anchor=hs[0].get('id','')
-                if not re.fullmatch(r'ecl-inpage-[A-Za-z0-9-]+',anchor) or anchor in provider_anchors:
-                    raise SourceError('DSA provider anchor is invalid or repeated')
-                provider_anchors.add(anchor)
-            elif labels[0] or text(values[0]) or provider is None:
+            if labels[:1] == LABELS[:1] and labels[1] in (PROVIDER, REPRESENTATIVE) and labels[2:] == LABELS[1:]:
+                row_layout = 'service'
+            elif labels[0] in ('', PROVIDER) and labels[1:] == LABELS:
+                row_layout = 'provider'
+            else:
+                raise SourceError('DSA service labels changed')
+            if layout is not None and row_layout != layout:
+                raise SourceError('DSA overview mixes incompatible service layouts')
+            layout = row_layout
+            if layout == 'service' or labels[0] == PROVIDER:
+                hs = [h for h in values[0].find_all('h2') if text(h)]
+                if len(hs) != 1:
+                    raise SourceError('DSA service or provider heading is missing or ambiguous')
+                heading = text(hs[0])
+                anchor = hs[0].get('id', '')
+                if not re.fullmatch(r'ecl-inpage-[A-Za-z0-9-]+', anchor) or anchor in anchors:
+                    raise SourceError('DSA service or provider anchor is invalid or repeated')
+                anchors.add(anchor)
+                if layout == 'service':
+                    provider = text(values[1])
+                    if labels[1] == REPRESENTATIVE and provider:
+                        provider = 'Juridisk representant i EU: ' + provider
+                else:
+                    provider = heading
+            elif text(values[0]) or provider is None:
                 raise SourceError('DSA continuation lacks a preceding provider')
-            service,kind,users,coordinator=[text(v) for v in values[1:5]]
+            if layout == 'service':
+                service = heading
+                if text(values[0]) != service:
+                    raise SourceError('DSA service heading does not match its labelled value')
+            else:
+                service = text(values[1])
+            kind,users,coordinator=[text(v) for v in values[2:5]]
             if any(not v or len(v)>2000 for v in [provider,service,kind,users,coordinator]):
                 raise SourceError('DSA service metadata is empty or excessive')
             key=service.casefold()
