@@ -24,6 +24,15 @@ def service(name='Example service', provider='Example provider', anchor='example
     return '<div class="ecl-container">'+''.join('<div class="ecl-row"><div>'+label+'</div><div>'+value+'</div></div>' for label,value in zip(labels,values))+'</div>'
 
 
+def service_first(name='Example service', organisation='Example provider', anchor='new-anchor',
+                  organisation_label='Main establishment of the provider in the EU'):
+    original=service()
+    old='<div>Main establishment of the provider in the EU</div><div><h2 id="ecl-inpage-example">Example provider</h2></div></div><div class="ecl-row"><div>Designated service</div><div>Example service</div>'
+    new=(f'<div>Designated service</div><div><h2 id="ecl-inpage-{anchor}">{name}</h2></div></div>'
+         f'<div class="ecl-row"><div>{organisation_label}</div><div>{organisation}</div>')
+    return original.replace(old,new,1)
+
+
 def page(*services, stamp='15 September 2026', before='', after=''):
     return ('<html><head><title>Example</title></head><body><h1>Supervision of the designated very large online platforms and search engines under DSA</h1>'+before+
             '<div class="ecl"><pre>Information updated on '+stamp+'.</pre>'+''.join(services or [service()])+'<h2 id="ecl-inpage-notes">Notes</h2></div>'+after+'</body></html>').encode()
@@ -83,6 +92,26 @@ class DsaTests(unittest.TestCase):
         install(s,body);new,alerts=poll(s,old);self.assertEqual([],alerts)
         self.assertNotIn('users',new['source_state']['records']['rows']['example service']['row']['fields'])
         self.assertEqual('2026-09-16',new['source_state']['records']['overview_date'])
+
+    def test_service_first_layout_preserves_state_without_layout_only_alert(self):
+        s=source();install(s);old,_=poll(s)
+        install(s,page(service_first()));new,alerts=poll(s,old)
+        self.assertEqual([],alerts)
+        row=new['source_state']['records']['rows']['example service']['row']
+        self.assertEqual('Example provider',row['fields']['provider'])
+        self.assertTrue(row['url'].endswith('#ecl-inpage-new-anchor'))
+
+    def test_service_first_layout_labels_legal_representative(self):
+        s=source();install(s,page(service_first(organisation_label='Legal representative in the EU')))
+        self.assertEqual('Juridisk representant i EU: Example provider',s.read_records()[0]['fields']['provider'])
+
+    def test_service_first_layout_rejects_mixed_rows_and_bad_labels(self):
+        for body in (page(service(),service_first(name='Other')),
+                     page(service_first(organisation_label='Unknown role')),
+                     page(service_first(),service_first(name='Other')),
+                     page(service_first(organisation=''))):
+            s=source();install(s,body)
+            with self.assertRaises(SourceError):s.read_records()
 
     def test_exact_selection_and_missing_selection(self):
         s=source(services=['Other service']);install(s,page(service(),service(name='Other service',provider='')))
