@@ -12,6 +12,10 @@ from .common import SourceError
 
 URL = "https://www.forbrukertilsynet.no/lov-og-rett/vedtak"
 CASE = re.compile(r"FOV[-–][0-9]{4}[-–][0-9A-Z]+(?:[-–][0-9A-Z]+)*\b", re.I)
+PDF_CASE = re.compile(
+    r"/wp-content/uploads/[0-9]{4}/[0-9]{2}/saksref-([0-9]{6})-vedtak-offentlig(?:-[0-9]+)?\.pdf",
+    re.I,
+)
 YEAR = re.compile(r"20[0-9]{2}")
 
 
@@ -50,10 +54,15 @@ class ConsumerDecisionsSource(SnapshotSource):
             for anchor in anchors:
                 title = " ".join(anchor.stripped_strings)
                 match = CASE.match(title)
-                if not match or not title[match.end():].strip(" :–-"):
-                    raise SourceError("Consumer decision link lacks a case number or title")
                 href = _href(anchor.get("href"))
-                case = match.group().replace("–", "-").upper()
+                if match and title[match.end():].strip(" :–-"):
+                    case = match.group().replace("–", "-").upper()
+                elif not match and title.strip(" :–-") and (pdf_case := PDF_CASE.fullmatch(urlparse(href).path)):
+                    # The authority also publishes scans whose case reference is in the PDF filename,
+                    # not in the visible index title. Keep this explicit format narrow.
+                    case = pdf_case[1]
+                else:
+                    raise SourceError("Consumer decision link lacks a case number or title")
                 existing = found.get(href)
                 if existing and (existing["case_number"] != case or existing["title"] != title):
                     raise SourceError("Consumer decision duplicate link has conflicting metadata")

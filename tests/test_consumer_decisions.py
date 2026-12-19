@@ -58,6 +58,24 @@ class ConsumerDecisionsTests(unittest.TestCase):
         reply(s,page(block(2020,LINK,True),block(2019,LINK.replace('First','Conflicting'))))
         with self.assertRaisesRegex(SourceError,'conflicting'):s.read_records()
 
+    def test_official_scan_with_case_reference_in_filename(self):
+        path = '/wp-content/uploads/2026/12/saksref-243616-vedtak-offentlig-1.pdf'
+        link = f'<a href="{path}">Fast Candy AS – Vedtak om overtredelsesgebyr</a>'
+        s = source(page(block(2026, LINK, True), block(2025, SECOND)))
+        state, alerts = poll(s)
+        self.assertEqual([], alerts)
+        reply(s, page(block(2026, LINK + link, True), block(2025, SECOND)))
+        row, = [r for r in s.read_records() if r['url'].endswith(path)]
+        self.assertEqual('243616', row['fields']['case_number'])
+        _, alerts = poll(s, state)
+        self.assertEqual(1, len(alerts))
+        self.assertEqual('Nyoppført vedtakslenke', alerts[0].item.alert_details[0])
+        for bad in (link.replace('saksref-', 'other-'),
+                    link.replace('Fast Candy AS – Vedtak om overtredelsesgebyr', ' '),
+                    link.replace('Fast Candy AS – Vedtak om overtredelsesgebyr', 'FOV-2026-123:')):
+            with self.subTest(bad=bad), self.assertRaisesRegex(SourceError, 'case number or title'):
+                source(page(block(2026, bad, True), block(2025, SECOND))).read_records()
+
     def test_bad_url_missing_identity_and_broken_year_structures_fail_closed(self):
         urls = ['https://other.example/a', 'https://user@www.forbrukertilsynet.no/lov-og-rett/vedtak/x',
                 'https://www.forbrukertilsynet.no:444/lov-og-rett/vedtak/x', '/unknown.pdf',
