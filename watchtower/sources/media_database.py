@@ -11,6 +11,7 @@ from .common import SourceError
 from .workbooks import table_rows
 
 PAGE_URL = 'https://www.medietilsynet.no/fakta/mediedatabasen/'
+SHEET_ALIASES = {'ownership': ('Datasett_Avis',)}
 PROFILES = {
     'ownership': ('Datasett_avis', 10, {'Avis':'name','Konsern':'group','Utgiverselskap':'publisher'}),
     'radio_content': ('Datasett_RadioInnholdskonsesjon', 11, {'Konsesjonsnummer':'number','Stasjon':'station',
@@ -77,7 +78,8 @@ class MediaDatabaseSource(SnapshotSource):
                 or not re.fullmatch(r'/globalassets/tema/mediedatabasen/[0-9]{6}_mediedatabasen_alle_data\.xlsx',parsed.path)):
             raise SourceError('Media database workbook is not the expected official attachment')
         name,width,mapping=PROFILES[self.dataset]
-        rows=table_rows(self._read(links[0]),name,self.max_unpacked_bytes,self.max_sheet_rows,width)
+        rows=table_rows(self._read(links[0]),name,self.max_unpacked_bytes,self.max_sheet_rows,width,
+                        sheet_aliases=SHEET_ALIASES.get(self.dataset, ()))
         headers=[_text(v) for v in rows[0]]
         if len(set(headers))!=len(headers) or any(not h for h in headers) or not set(mapping)<=set(headers):
             raise SourceError('Media database worksheet headers changed')
