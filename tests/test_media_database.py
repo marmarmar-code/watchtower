@@ -74,6 +74,23 @@ class MediaDatabaseTests(unittest.TestCase):
         self.load(s,book('ownership',[a,b]),year=2025)
         with self.assertRaisesRegex(SourceError,'regressed'):poll(s,third)
 
+    def test_ownership_sheet_rename_preserves_keys_and_rejects_ambiguous_names(self):
+        s=self.source()
+        raw=book('ownership',[row('ownership')])
+        self.load(s,raw);state,alerts=poll(s);self.assertEqual([],alerts)
+        renamed=mutate(raw,'xl/workbook.xml',lambda b:b.replace(b'Datasett_avis',b'Datasett_Avis'))
+        self.load(s,renamed);same,alerts=poll(s,state)
+        self.assertEqual([],alerts);self.assertEqual(state,same)
+
+        def add_alias(raw_xml):
+            root=E.fromstring(raw_xml)
+            E.SubElement(root.find(NS+'sheets'),NS+'sheet',{'name':'Datasett_Avis',RID:'rId2'})
+            return E.tostring(root)
+        self.load(s,mutate(raw,'xl/workbook.xml',add_alias))
+        with self.assertRaises(SourceError) as caught:
+            s.read_records()
+        self.assertIn('absent or ambiguous',str(caught.exception.__cause__))
+
     def test_publisher_and_group_change_stay_under_publication_key(self):
         s=self.source();self.load(s,book('ownership',[row('ownership')]));state,_=poll(s)
         self.load(s,book('ownership',[row('ownership',publisher='New Publisher',group='New Group')]))

@@ -29,7 +29,7 @@ def _xml(raw):
 
 
 def table_rows(raw, sheet_name, max_unpacked, max_rows, columns, *,
-               allow_cached_formulas=False, allow_blank_rows=False):
+               allow_cached_formulas=False, allow_blank_rows=False, sheet_aliases=()):
     """Read text values; explicit cache mode never evaluates Excel formulas."""
     try:
         with ZipFile(BytesIO(raw)) as archive:
@@ -44,7 +44,7 @@ def table_rows(raw, sheet_name, max_unpacked, max_rows, columns, *,
             sheets = workbook.findall(NS+'sheets/'+NS+'sheet')
             if not sheets or len({s.get('name') for s in sheets}) != len(sheets) or len({s.get(RID) for s in sheets}) != len(sheets):
                 raise SourceError('Workbook sheet names or relationships repeat')
-            chosen = [s for s in sheets if s.get('name') == sheet_name]
+            chosen = [s for s in sheets if s.get('name') in (sheet_name, *sheet_aliases)]
             if len(chosen) != 1:
                 raise SourceError('Requested worksheet is absent or ambiguous')
             relationships = _xml(archive.read('xl/_rels/workbook.xml.rels'))
