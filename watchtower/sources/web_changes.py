@@ -5,7 +5,7 @@ from dataclasses import replace
 from difflib import SequenceMatcher
 from urllib.parse import urldefrag, urljoin, urlsplit
 
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, Tag
 from soupsieve import compile as compile_selector
 
 from .changes import SnapshotSource, document, integer, public_url, strings
@@ -162,6 +162,36 @@ class WebChangesSource(SnapshotSource):
             if not self.minimum <= len(text) <= self.maximum:
                 raise SourceError("Selected page text is outside configured length limits")
             return [{"key": self.url, "title": self.config.label, "url": self.url, "fields": {"text": text}}]
+        # A document list can split one visible title into adjacent anchors
+        # pointing at the same PDF. Only recover a text-only list item with
+        # exactly two selected, contiguous anchors split within a word.
+        # Never combine titles across list items or distinct destinations.
+        split_titles = {}
+        if not any((self.title_selector, self.published_selector,
+                    self.display_title_selector, self.text_selector)):
+            selected = {id(node) for node in nodes}
+            for node in nodes:
+                parent = node.parent
+                if node.name != "a" or parent is None or parent.name != "li":
+                    continue
+                children = [child for child in parent.children
+                            if isinstance(child, Tag) or str(child).strip()]
+                if len(children) != 2 or children[0] is not node:
+                    continue
+                other = children[1]
+                href = node.get("href", "")
+                if (not isinstance(other, Tag) or other.name != "a"
+                        or id(other) not in selected or node.next_sibling is not other
+                        or href != other.get("href")
+                        or not urlsplit(href).path.lower().endswith(".pdf")
+                        or node.find(True) or other.find(True)):
+                    continue
+                first, second = node.get_text(), other.get_text()
+                if (not first or not second or first == second
+                        or not first[-1].isalnum() or not second[0].isalnum()):
+                    continue
+                combined = re.sub(r"\s+", " ", first + second).strip()
+                split_titles[id(node)] = split_titles[id(other)] = combined
         records = {}
         for node in nodes:
             if not node.get("href"):
@@ -173,7 +203,7 @@ class WebChangesSource(SnapshotSource):
             title_node = node.select_one(self.title_selector) if self.title_selector else node
             if title_node is None:
                 raise SourceError("Configured link title selector no longer matches")
-            title = re.sub(r"\s+", " ", title_node.get_text(" ", strip=True)).strip()
+            title = split_titles.get(id(node)) or re.sub(r"\s+", " ", title_node.get_text(" ", strip=True)).strip()
             if not title:
                 raise SourceError("Selected link lacks a visible title")
             record = {"key": url, "title": title, "url": url, "fields": {"title": title}}

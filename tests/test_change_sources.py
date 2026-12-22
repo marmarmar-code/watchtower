@@ -301,6 +301,35 @@ class WebTests(unittest.TestCase):
         self.assertIn('Price 20',detail)
         self.assertLess(len(detail),1000)
 
+    def test_split_pdf_title_keeps_word_and_stable_url(self):
+        source = WebChangesSource(config('web_links', selector='main a[href$=".pdf"]',
+                                         events=['added']))
+        source.get = Mock(return_value=response(
+            b'<main><ul><li><a href="/one.pdf">Annual report</a></li></ul></main>'))
+        previous, _ = poll(source)
+        source.get.return_value = response(
+            b'<main><ul><li><a href="/one.pdf">Annual re</a><a href="/one.pdf">port</a></li>'
+            b'<li><a href="/two.pdf">Public consult</a><a href="/two.pdf">ation</a></li></ul></main>')
+        _, alerts = poll(source, previous)
+        self.assertEqual(1, len(alerts))
+        self.assertEqual('Public consultation', alerts[0].item.title)
+        self.assertEqual('https://example.test/two.pdf', alerts[0].item.url)
+        self.assertEqual(['Annual report', 'Public consultation'],
+                         [r['title'] for r in source.read_records()])
+
+    def test_split_pdf_recovery_does_not_hide_ambiguous_titles(self):
+        source = WebChangesSource(config('web_links', selector='main a[href$=".pdf"]'))
+        for body in [
+            b'<li><a href="/one.pdf">First title</a></li><li><a href="/one.pdf">Second title</a></li>',
+            b'<li><a href="/one.pdf">First title</a> <a href="/one.pdf">Second title</a></li>',
+            b'<li><a href="/one.pdf">First</a><a href="/two.pdf">Other</a><a href="/one.pdf">title</a></li>',
+            b'<li><a href="/one.pdf">First</a> and <a href="/one.pdf">second</a></li>',
+        ]:
+            with self.subTest(body=body):
+                source.get = Mock(return_value=response(b'<main><ul>' + body + b'</ul></main>'))
+                with self.assertRaisesRegex(SourceError, 'conflicting titles'):
+                    source.read_records()
+
     def test_transient_missing_selector_is_retried(self):
         source = WebChangesSource(config('web_links', selector='main a'))
         source.sleep = Mock()
