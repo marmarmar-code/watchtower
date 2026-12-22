@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from datetime import datetime
+from datetime import datetime, timezone
 import json
 import re
 from urllib.parse import urljoin, urlparse
@@ -102,18 +102,114 @@ class ResearchAwardsSource(SnapshotSource):
             raise ValueError('urls must be official Forskningsrådet /utlysninger/ pages')
         if self.complete or 'removed' in self.events:
             raise ValueError('Call result pages cannot confirm removals')
+        self._batch = None
+        self._next_discovery = None
         self.field_labels = {'project_number': 'Prosjektnummer', 'organisation': 'Organisasjon',
             'project_title': 'Prosjekttittel', 'theme': 'Tema', 'requested_amount': 'Søkt beløp (kroner)',
             'awarded_amount': 'Tildelt beløp (kroner)', 'degree_institution': 'Gradsgivende institusjon',
             'outcome': 'Utfall', **self.field_labels}
 
+    def fetch_with_state(self, previous):
+        if not self.discovery:
+            return super().fetch_with_state(previous)
+        source_state = (previous or {}).get("source_state", {})
+        stored = source_state.get("records", {})
+        same_scope = stored.get("scope") == self.scope
+        old_rows = stored.get("rows", {}) if same_scope else {}
+        prior_batch = source_state.get("research_discovery") if same_scope else None
+        if prior_batch is not None:
+            if (not isinstance(prior_batch, dict) or prior_batch.get("scope") != self.scope
+                    or not isinstance(prior_batch.get("queue"), list)
+                    or not all(isinstance(url, str) for url in prior_batch["queue"])
+                    or len(set(prior_batch["queue"])) != len(prior_batch["queue"])
+                    or not isinstance(prior_batch.get("checked_at"), dict)
+                    or not all(isinstance(url, str) and isinstance(stamp, str)
+                               for url, stamp in prior_batch["checked_at"].items())
+                    or not isinstance(prior_batch.get("baseline_pending"), list)
+                    or not all(isinstance(url, str) for url in prior_batch["baseline_pending"])
+                    or not set(prior_batch["baseline_pending"]) <= set(prior_batch["queue"])
+                    or not set(prior_batch["checked_at"]) <= set(prior_batch["queue"])):
+                raise SourceError("Invalid private research discovery progress")
+        self._batch = {"prior": prior_batch, "baseline": not same_scope, "old_rows": old_rows}
+        self._next_discovery = None
+        self.coverage_warnings = []
+        try:
+            items = super().fetch_with_state(previous)
+            # Retain the actual last accepted rows for unvisited pages, not
+            # cached copies presented as fresh observations. In particular,
+            # preserve pending confirmation state and avoid false new alerts.
+            selected = set(self._batch["selected"])
+            unvisited = set(self._batch["all_urls"]) - selected
+            current = self._next["rows"]
+            for key, value in old_rows.items():
+                row = value.get("row", {})
+                if row.get("url") in unvisited:
+                    current[key] = value
+            if len(current) > self.max_records:
+                raise SourceError("Forskningsrådet retained results exceed max_records")
+            self._next_discovery = self._batch["next"]
+            return items
+        finally:
+            self._batch = None
+
+    def augment_state(self, state):
+        state = super().augment_state(state)
+        if self.discovery and self._next_discovery is not None:
+            return {**state, "source_state": {**state["source_state"],
+                    "research_discovery": self._next_discovery}}
+        return state
+
+    def _select_batch(self, urls):
+        prior = self._batch["prior"] or {}
+        allowed = set(urls)
+        queue = [url for url in prior.get("queue", []) if url in allowed]
+        present = set(queue)
+        new = [url for url in urls if url not in present]
+        # Reserve at least half the budget for existing queued pages (one
+        # page when the budget is one). Newly published results get some
+        # priority, but continuous additions cannot starve existing pages.
+        if queue:
+            priority = min(len(new), self.max_discovery_calls // 2)
+            ordered = new[:priority] + queue + new[priority:]
+        else:
+            known_pages = {value.get("row", {}).get("url")
+                           for value in self._batch["old_rows"].values()}
+            ordered = [url for url in new if url not in known_pages]
+            ordered.extend(url for url in new if url in known_pages)
+        selected = ordered[:self.max_discovery_calls]
+        checked = {url: stamp for url, stamp in prior.get("checked_at", {}).items()
+                   if url in allowed}
+        stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        checked.update({url: stamp for url in selected})
+        baseline_pending = set(urls) if self._batch["baseline"] else (
+            set(prior.get("baseline_pending", [])) & allowed)
+        if len(urls) > self.max_discovery_calls:
+            # Even after a full rotation, no individual run is a fresh full
+            # snapshot. Surface this limitation without discarding results.
+            self.coverage_warnings.append("research_discovery_batched")
+        self._batch.update({
+            "all_urls": urls, "selected": selected,
+            "baseline_pending": baseline_pending,
+            "next": {"scope": self.scope,
+                     "queue": ordered[self.max_discovery_calls:] + selected,
+                     "checked_at": checked,
+                     "baseline_pending": sorted(baseline_pending - set(selected))},
+        })
+        return selected
+
     def _item(self, row, event, details, suppress):
+        initial_page = self._batch and row['url'] in self._batch.get("baseline_pending", ())
         return super()._item(row, event, details,
-                             suppress or row['url'] in self.suppressed_call_urls)
+                             suppress or initial_page or row['url'] in self.suppressed_call_urls)
 
     def read_records(self):
         records = []
         urls = self._discovered_urls() if self.discovery else self.urls
+        if self.discovery:
+            if self._batch is not None:
+                urls = self._select_batch(urls)
+            elif len(urls) > self.max_discovery_calls:
+                raise SourceError('Forskningsrådet selected result calls exceed max_discovery_calls')
         for url in urls:
             fifth_heading, result_rows = _result_table(document(self, url))
             fifth_field = FIFTH_COLUMNS[fifth_heading]
@@ -193,6 +289,4 @@ class ResearchAwardsSource(SnapshotSource):
             all_urls.add(url)
             if int(match.group(1)) in self.discovery_years:
                 urls.append(url)
-        if len(urls) > self.max_discovery_calls:
-            raise SourceError('Forskningsrådet selected result calls exceed max_discovery_calls')
         return tuple(urls)
