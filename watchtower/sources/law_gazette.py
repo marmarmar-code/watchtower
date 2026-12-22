@@ -111,7 +111,16 @@ class LawGazetteSource(SnapshotSource):
             if len(classes)!=1 or classes[0] not in ALLOWED or classes[0] in metadata:
                 raise SourceError('Gazette document metadata schema changed')
             metadata[classes[0]]=text(node)
-        if not REQUIRED<=set(metadata) or any(not metadata[k] for k in REQUIRED):
+        # Parliamentary decisions are published in the regulation collection,
+        # but a decision of the legislature need not name a ministry. An
+        # explicitly empty ministry, or missing metadata on any other type,
+        # is still a source error. Keep all identity checks below.
+        required=REQUIRED
+        if (metadata.get('dokid','').startswith('LTI/forskrift/')
+                and metadata.get('title','').startswith('Stortingsvedtak ')
+                and 'ministry' not in metadata):
+            required=REQUIRED-{'ministry'}
+        if not required<=set(metadata) or any(not metadata[k] for k in required):
             raise SourceError('Gazette required document metadata is absent')
         ident=metadata['dokid'];match=DOC_ID.fullmatch(ident)
         if not match:

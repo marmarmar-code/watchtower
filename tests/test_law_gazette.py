@@ -92,6 +92,27 @@ class LawGazetteTests(unittest.TestCase):
         fields=next(iter(same['source_state']['records']['rows'].values()))['row']['fields']
         self.assertIsNone(fields['basedOn'])
 
+    def test_parliamentary_decision_without_ministry_keeps_complete_archive(self):
+        s=src();initial=[member()];install(s,initial);state,_=poll(s)
+        name,raw=member('forskrift','2',title='Stortingsvedtak om eksempel')
+        without=raw.replace(b'<dd class="ministry">Example ministry</dd>',b'')
+        install(s,initial+[(name,without)])
+        after,alerts=poll(s,state)
+        self.assertEqual(1,len(alerts))
+        self.assertEqual('added',alerts[0].item.metadata['event'])
+        rows=after['source_state']['records']['rows']
+        self.assertEqual(2,len(rows))
+        self.assertIsNone(rows['LTI/forskrift/2026-01-23-2']['row']['fields']['ministry'])
+        install(s,initial+[(name,without)])
+        _,alerts=poll(s,after);self.assertEqual([],alerts)
+        # The exception must not hide other absent fields or malformed metadata.
+        for bad in (without.replace(b'<dd class="journalNumber">2026-1</dd>',b''),
+                    without.replace(b'<title>Stortingsvedtak om eksempel</title>',b'<title>Mismatch</title>'),
+                    raw.replace(b'Example ministry',b''),
+                    without.replace(b'Stortingsvedtak om eksempel',b'Ordinary regulation')):
+            with self.subTest(bad=bad[:80]):
+                with self.assertRaises(SourceError):src()._archive(archive([(name,bad)]),2026)
+
     def test_utf8_is_explicit_and_invalid_bytes_are_rejected(self):
         name,raw=member(title='Endring av vilkår')
         raw=raw.replace('<dd class="title">Endring av vilkår</dd>'.encode(),
