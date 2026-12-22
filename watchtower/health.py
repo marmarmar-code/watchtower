@@ -26,6 +26,7 @@ class SourceHealth:
     interval_minutes: int
     coverage_warnings: tuple[str, ...] = ()
     last_item_count: int | None = None
+    historical_gap: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -76,6 +77,9 @@ def inspect_health(
     status_state = state.load("_status") or {}
     raw_errors = status_state.get("errors", {})
     error_ids = set(raw_errors) if isinstance(raw_errors, dict) else set()
+    historical_gaps = status_state.get("historical_gap_windows", {})
+    if not isinstance(historical_gaps, dict):
+        historical_gaps = {}
     entries: list[SourceHealth] = []
     for source in config.sources:
         if not source.enabled:
@@ -106,6 +110,7 @@ def inspect_health(
                 interval_minutes=interval,
                 coverage_warnings=tuple(source_state.get("coverage_warnings", [])),
                 last_item_count=source_state.get("last_item_count"),
+                historical_gap=source_state.get("historical_gap") or historical_gaps.get(source.id),
             )
         )
     journal = pending(state)
@@ -141,4 +146,12 @@ def render_health(report: HealthReport, *, redacted: bool = False) -> str:
             f"{entry.last_item_count if entry.last_item_count is not None else '-'}\t"
             f"{', '.join(entry.coverage_warnings) or 'ingen registrert begrensning'}"
         )
+    gaps = [entry for entry in report.entries if entry.historical_gap]
+    if gaps:
+        lines.append("HISTORISKE DEKNINGSHULL (IKKE VERIFISERT; IKKE BEVIS PÅ TAP)")
+        for entry in gaps:
+            gap = entry.historical_gap
+            lines.append(f"{entry.source_id}\t{gap.get('first_unverified_at', '-')} → "
+                         f"{gap.get('last_recovered_at', '-')}\t"
+                         f"{gap.get('incidents', '-')} registrerte avbrudd")
     return "\n".join(lines)

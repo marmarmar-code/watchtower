@@ -77,6 +77,20 @@ class HealthTests(unittest.TestCase):
             self.assertNotIn("healthy\t", rendered)
             self.assertNotIn("failed", rendered)
 
+    def test_historical_gap_visible_privately_but_not_redacted(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = StateStore(directory)
+            state.save("healthy", {"last_checked_at": AT.isoformat()})
+            state.save("_status", {"historical_gap_windows": {
+                "healthy": {"first_unverified_at": "2026-08-01T10:00:00+00:00",
+                            "last_recovered_at": AT.isoformat(), "incidents": 2}
+            }})
+            report = inspect_health(config(), state, at=AT)
+            output = render_health(report)
+            self.assertIn("HISTORISKE DEKNINGSHULL", output)
+            self.assertIn("2 registrerte avbrudd", output)
+            self.assertNotIn("2026-08-01", render_health(report, redacted=True))
+
     def test_zero_enabled_sources_is_not_healthy(self):
         report = inspect_health(Config(()), StateStore("unused"), at=AT)
         self.assertFalse(report.okay)
