@@ -93,6 +93,27 @@ kildeopplysninger. Forløp og eventuelle
 manglende nyheter må vurderes redaksjonelt; aldri nullstill state for å
 få grønn status.
 
+## Forskningsrådets resultatoversikt
+
+Ved automatisk oppdagelse av utlysninger kontrolleres hele den offisielle
+utlysningslisten ved hver henting. Hvis antall publiserte resultatsider
+overskrider `max_discovery_calls`, leses en avgrenset gruppe per kjøring
+i stedet for å forkaste hele kilden. Kallbudsjettet øker ikke. Nyoppdagede
+sider får delvis prioritet, mens en vedvarende kø sikrer at tidligere
+sider også kontrolleres på nytt. Ved budsjett én brukes køen alene.
+
+`research_discovery_batched` betyr at én kjøring ikke er et komplett,
+ferskt uttrekk. Privat kilde-state viser kø og siste vellykkede henting per
+side. Med 23 sider og budsjett på åtte trengs normalt tre vellykkede runder
+for en full rotasjon. Nye eller korrigerte resultater kan derfor oppdages
+senere enn kildens vanlige intervall. En avbrutt batch flytter ikke køen
+eller erstatter gamle data. Ubesøkte sider beholder sine sist aksepterte
+rader; de rapporteres ikke som nye observasjoner. Varsling for den første
+grunnlinjen undertrykkes per side; senere nye utlysninger vurderes normalt.
+Alle beholdte poster er fortsatt begrenset av `max_records`. Innvilgelser
+som oppdateres eller forsvinner mellom to besøk kan ikke garanteres fanget
+opp. Kildens konfigurerte år må fortsatt vedlikeholdes bevisst.
+
 ## RSS-feil
 
 Nye startpakker bruker én kilde per feed. I eksisterende konfigurasjoner med flere

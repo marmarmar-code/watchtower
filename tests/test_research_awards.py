@@ -131,6 +131,121 @@ class ResearchAwardsTests(unittest.TestCase):
             with self.subTest(raw=raw), self.assertRaises(SourceError):
                 discovery(raw, [html()]).read_records()
 
+    def test_bounded_batches_preserve_history_and_do_not_alert_old_initial_pages(self):
+        from tests.test_change_sources import poll
+        cards = [('Se Resultat', f'/utlysninger/2026/{name}/', 'status--result-is-published')
+                 for name in ('a', 'b', 'c')]
+        def page(project, title='Title'):
+            return html(values=[str(project), 'Org', title, 'Tema', '100', 'date'])
+        def make(cards, pages):
+            return discovery(listing(cards), pages, max_discovery_calls=1)
+        first = make(cards, [page(1)])
+        state, alerts = poll(first)
+        self.assertFalse(alerts)
+        self.assertEqual(['research_discovery_batched'], first.coverage_warnings)
+        self.assertEqual(2, first.get.call_count)
+        second = make(cards, [page(2)])
+        state, alerts = poll(second, state)
+        self.assertFalse(alerts)  # initial baseline is per page, not per first run
+        third = make(cards, [page(3)])
+        state, alerts = poll(third, state)
+        self.assertFalse(alerts)
+        self.assertEqual(3, len(state['source_state']['records']['rows']))
+        self.assertEqual(3, len(state['source_state']['research_discovery']['checked_at']))
+        self.assertEqual([], state['source_state']['research_discovery']['baseline_pending'])
+        fourth = make(cards, [page(1, 'Changed')])
+        from dataclasses import replace
+        fourth.config = replace(fourth.config, alert_on_update=True)
+        state, alerts = poll(fourth, state)
+        self.assertEqual(['Changed'], [a.item.title for a in alerts])
+        new = ('Se Resultat', '/utlysninger/2026/d/', 'status--result-is-published')
+        for project in (2, 3):
+            state, alerts = poll(make([new, *cards], [page(project)]), state)
+            self.assertFalse(alerts)
+        # Old queue advances despite additions; newly published call is not
+        # mistaken for an initial baseline when it reaches the head.
+        state, alerts = poll(make([*cards, new], [page(1, 'Changed')]), state)
+        self.assertFalse(alerts)
+        state, alerts = poll(make([new, *cards], [page(4, 'New grant')]), state)
+        self.assertEqual(['New grant'], [a.item.title for a in alerts])
+        self.assertEqual(4, len(state['source_state']['records']['rows']))
+
+    def test_existing_snapshot_migration_and_failed_batch_preserve_rows_and_cursor(self):
+        from copy import deepcopy
+        from tests.test_change_sources import poll
+        cards = [('Se Resultat', f'/utlysninger/2026/{name}/', 'status--result-is-published')
+                 for name in ('a', 'b', 'c')]
+        def p(project, title='Title'):
+            return html(values=[str(project), 'Org', title, '', '100', 'date'])
+        first = discovery(listing(cards[:2]), [p(1), p(2)], max_discovery_calls=2)
+        state, _ = poll(first)
+        # Simulate the original full snapshot schema before batching.
+        state['source_state'].pop('research_discovery')
+        previous = deepcopy(state)
+        interrupted = discovery(listing(cards), [p(3), b'<html>bad</html>'], max_discovery_calls=2)
+        with self.assertRaises(SourceError):
+            poll(interrupted, state)
+        self.assertEqual(previous, state)
+        # Retry starts with the same newly discovered page, then refreshes
+        # one old page; the unvisited old page is retained without alert.
+        retry = discovery(listing(cards), [p(3, 'Newly announced'), p(1)], max_discovery_calls=2)
+        state, alerts = poll(retry, state)
+        self.assertEqual(['Newly announced'], [a.item.title for a in alerts])
+        self.assertEqual(3, len(state['source_state']['records']['rows']))
+        self.assertEqual(2, len(state['source_state']['research_discovery']['checked_at']))
+        self.assertEqual(['research_discovery_batched'], retry.coverage_warnings)
+        after = discovery(listing(cards), [p(2), p(3, 'Newly announced')], max_discovery_calls=2)
+        state, alerts = poll(after, state)
+        self.assertFalse(alerts)
+        self.assertEqual(3, len(state['source_state']['research_discovery']['checked_at']))
+
+    def test_batch_retained_snapshot_bound_and_coverage_transition(self):
+        from copy import deepcopy
+        from tests.test_change_sources import poll
+        cards = [('Se Resultat', f'/utlysninger/2026/{name}/', 'status--result-is-published')
+                 for name in ('a', 'b', 'c')]
+        def p(i):
+            return html(values=[str(i), 'Org', f'Project {i}', '', '100', 'date'])
+        first = discovery(listing(cards), [p(1)], max_discovery_calls=1, max_records=2)
+        state, _ = poll(first)
+        second = discovery(listing(cards), [p(2)], max_discovery_calls=1, max_records=2)
+        state, _ = poll(second, state)
+        previous = deepcopy(state)
+        third = discovery(listing(cards), [p(3)], max_discovery_calls=1, max_records=2)
+        with self.assertRaisesRegex(SourceError, 'retained results exceed'):
+            poll(third, state)
+        self.assertEqual(previous, state)
+        # Shrinking the published listing to one page is a full confirmed
+        # selection again. Removed calls are not "removed" journal events.
+        single = discovery(listing(cards[:1]), [p(1)], max_discovery_calls=1, max_records=2)
+        state, alerts = poll(single, state)
+        self.assertFalse(alerts)
+        self.assertEqual([], single.coverage_warnings)
+        self.assertEqual(1, len(state['source_state']['records']['rows']))
+        broken = deepcopy(state)
+        broken['source_state']['research_discovery']['queue'] *= 2
+        invalid = discovery(listing(cards[:1]), [p(1)], max_discovery_calls=1, max_records=2)
+        with self.assertRaisesRegex(SourceError, 'Invalid private research discovery progress'):
+            poll(invalid, broken)
+        self.assertEqual(0, invalid.get.call_count)
+
+    def test_batch_prioritizes_new_calls_without_starving_existing_queue(self):
+        from tests.test_change_sources import poll
+        def card(i):
+            return ('Se Resultat', f'/utlysninger/2026/c{i}/', 'status--result-is-published')
+        def p(i):
+            return html(values=[str(i+1), 'Org', f'Project {i}', '', '100', 'date'])
+        first = discovery(listing([card(i) for i in range(4)]), [p(0), p(1)], max_discovery_calls=2)
+        state, _ = poll(first)
+        for new_index, old_index in ((4, 2), (5, 3), (6, 0)):
+            n = discovery(listing([card(i) for i in range(new_index+1)]),
+                          [p(new_index), p(old_index)], max_discovery_calls=2)
+            state, alerts = poll(n, state)
+            self.assertIn(f'Project {new_index}', [a.item.title for a in alerts])
+            checked = state['source_state']['research_discovery']['checked_at']
+            self.assertIn(f'https://www.forskningsradet.no/utlysninger/2026/c{old_index}/', checked)
+        self.assertEqual(7, len(state['source_state']['records']['rows']))
+
     def test_notification_routing_preserves_rows_scope_and_history(self):
         from dataclasses import replace
         from tests.test_change_sources import poll
