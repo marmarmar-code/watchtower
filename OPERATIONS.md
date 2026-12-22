@@ -49,7 +49,15 @@ En vellykket henting beviser heller ikke at kildens publiserte data er ferske.
 Ved en mislykket kildekontroll bevarer Watchtower siste gyldige data og
 registrerer tidspunktet da feilen først ble sett. Kilder med feil blir ikke
 deaktivert. De prøves igjen etter 5 minutter, deretter 15 minutter og
-deretter hvert 60. minutt mens feilen vedvarer. En vellykket kontroll
+deretter tidligst hvert 60. minutt mens feilen vedvarer, men aldri oftere enn
+kildens ordinære intervall etter tredje feil. Ved HTTP 429 avsluttes forsøket
+uten gjentatte kall i samme request. En gyldig Retry-After (sekunder eller
+HTTP-dato) respekteres også mellom kjøringer; lange ventetider legges til
+neste henting i stedet for å holde runneren opptatt. En 429 stanser videre
+kall til samme vert i kjøringen frem til ny tillatt tid. Stortingets
+dokumenterte grense er 100 kall per minutt; alle adaptere deler et rullerende
+budsjett på 80 kall per minutt for denne verten. Det betyr ikke at en delt
+runner-IP aldri kan bli ratebegrenset. En vellykket kontroll
 nullstiller denne ekstra ventetiden og gjenopptar kildens ordinære intervall.
 Dette reduserer gjentatte kall når en ekstern tjeneste har problemer.
 Ved en ny installasjon uten tidligere `retry_after` benyttes eksisterende
@@ -73,8 +81,15 @@ historiske hull. Eventuell innhenting må vurderes etter den aktuelle
 kildens historikk-/API-kontrakt, ikke ved å sende gamle elementer som nye.
 
 Privat `state/_status.json` lagrer `retry_after`, `error_since`
-og én kjørings `recovery_gaps` (antall timer). Disse verdiene er
-driftsmetadata, ikke publiserbare kildeopplysninger. Forløp og eventuelle
+og én kjørings `recovery_gaps` (antall timer). Fra og med denne endringen
+beholdes også `historical_gap_windows`: første uverifiserte tidspunkt, siste
+gjenoppretting og antall registrerte lange avbrudd per kilde. Dette vises i
+privat `status`, uavhengig av den aktuelle HTTP-helsen. Intervallet er en
+omsluttende periode, ikke et sammenhengende avbrudd. Nye vellykkede kjøringer
+fjerner ikke denne historikken. En kildevis gjennomgang av opprinnelig
+publiseringshistorikk må dokumenteres separat; eldre avbrudd kan ikke
+rekonstrueres automatisk. Disse verdiene er driftsmetadata, ikke publiserbare
+kildeopplysninger. Forløp og eventuelle
 manglende nyheter må vurderes redaksjonelt; aldri nullstill state for å
 få grønn status.
 

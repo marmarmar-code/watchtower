@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import unittest
+from datetime import datetime, timedelta, timezone
+from email.utils import format_datetime
 import xml.etree.ElementTree as ET
 from unittest.mock import Mock
 
@@ -10,7 +12,7 @@ from watchtower.config import FilterRule, SourceConfig
 from watchtower.diagnostics import failure_detail
 from watchtower.engine import evaluate
 from watchtower.models import Item
-from watchtower.sources.common import Source, SourceError
+from watchtower.sources.common import Source, SourceError, HttpRequestBudget
 from watchtower.sources.stortinget import _stable_text
 
 
@@ -53,18 +55,73 @@ class ResilienceTests(unittest.TestCase):
         self.assertEqual(2, source.session.get.call_count)
         self.assertEqual([1.0], delays)
 
-    def test_retry_after_is_bounded_and_honoured(self):
-        delays: list[float] = []
-        source = StubSource(
-            self.source_config(),
-            retry_attempts=2,
-            sleep=delays.append,
-        )
-        source.session.get = Mock(side_effect=[response(429, retry_after="60"), response(200)])
+    def test_rate_limit_ends_request_and_preserves_deadline(self):
+        for method, header in [
+            ("get", "3600"),
+            ("post", format_datetime(datetime.now(timezone.utc) + timedelta(hours=1), usegmt=True)),
+            ("get", None),
+        ]:
+            with self.subTest(method=method, header=header):
+                delays = []
+                source = StubSource(self.source_config(), retry_attempts=3, sleep=delays.append)
+                reply = response(429, retry_after=header)
+                call = Mock(return_value=reply)
+                setattr(source.session, method, call)
+                before = datetime.now(timezone.utc)
+                with self.assertRaisesRegex(SourceError, "HTTP 429") as cm:
+                    getattr(source, method)("https://example.test/source")
+                self.assertEqual(1, call.call_count)
+                self.assertEqual([], delays)
+                if header:
+                    self.assertGreater(cm.exception.retry_not_before, before + timedelta(minutes=59))
+                else:
+                    self.assertGreater(cm.exception.retry_not_before, before + timedelta(minutes=4))
 
-        source.get("https://example.test/source")
+    def test_long_service_retry_after_defers_without_sleep(self):
+        delays = []
+        source = StubSource(self.source_config(), retry_attempts=3, sleep=delays.append)
+        source.session.get = Mock(return_value=response(503, retry_after="120"))
+        with self.assertRaises(SourceError) as cm:
+            source.get("https://example.test/source")
+        self.assertIsNotNone(cm.exception.retry_not_before)
+        self.assertEqual(1, source.session.get.call_count)
+        self.assertEqual([], delays)
 
-        self.assertEqual([30.0], delays)
+    def test_shared_stortinget_rate_budget_limits_rolling_window(self):
+        ticks = [0.0]
+        delays = []
+        def sleep(delay):
+            delays.append(delay)
+            ticks[0] += delay
+        budget = HttpRequestBudget(clock=lambda: ticks[0], sleep=sleep)
+        urls = ["https://data.stortinget.no/eksport/saker", "https://data.stortinget.no/eksport/voteringer"]
+        one, two = StubSource(self.source_config()), StubSource(self.source_config())
+        one.request_budget = two.request_budget = budget
+        one.session.get = Mock(return_value=response(200))
+        two.session.get = Mock(return_value=response(200))
+        for _ in range(40):
+            one.get(urls[0])
+            two.get(urls[1])
+        self.assertEqual([], delays)
+        two.get("https://example.test/source")
+        self.assertEqual([], delays)
+        one.get(urls[0])
+        self.assertAlmostEqual(60.01, delays[0])
+        self.assertEqual(1, len(delays))
+
+    def test_shared_budget_blocks_other_requests_to_rate_limited_host(self):
+        budget = HttpRequestBudget()
+        one, two = StubSource(self.source_config()), StubSource(self.source_config())
+        one.request_budget = two.request_budget = budget
+        one.session.get = Mock(return_value=response(429))
+        two.session.get = Mock(return_value=response(200))
+        with self.assertRaises(SourceError):
+            one.get("https://example.test/one")
+        with self.assertRaises(SourceError):
+            two.get("https://example.test/two")
+        self.assertEqual(0, two.session.get.call_count)
+        two.get("https://other.test/two")
+        self.assertEqual(1, two.session.get.call_count)
 
     def test_permanent_http_failure_is_not_retried(self):
         delays: list[float] = []

@@ -26,6 +26,7 @@ from watchtower.engine import (
 from watchtower.models import Item
 from watchtower.incidents import reportable_failures, recovered_failures
 from watchtower.runtime_safety import validate_runtime
+from watchtower.sources.common import SourceError
 from watchtower.sources.doffin import _item as doffin_item
 from watchtower.sources.euronext import _listview_items
 from watchtower.state import StateStore
@@ -341,6 +342,26 @@ class CoreTests(unittest.TestCase):
             self.assertEqual((moment + timedelta(minutes=60)).isoformat(timespec="seconds"),
                              state.load("_status")["retry_after"]["x"])
 
+    def test_provider_retry_deadline_and_regular_interval_survive_scheduler_ticks(self):
+        source = self.source(options={"interval_minutes": 360})
+        moment = datetime(2026, 10, 6, 10, tzinfo=timezone.utc)
+        deadline = moment + timedelta(hours=8, microseconds=1)
+        failing = Mock()
+        failing.fetch_with_state.side_effect = SourceError("HTTP 429", retry_not_before=deadline)
+        with tempfile.TemporaryDirectory() as tmp:
+            state = StateStore(tmp)
+            config = Config((source,))
+            run(config, state, None, respect_intervals=True, run_at=moment, source_factory=lambda _: failing)
+            self.assertEqual("2026-10-06T18:00:01+00:00", state.load("_status")["retry_after"]["x"])
+            run(config, state, None, respect_intervals=True, run_at=moment+timedelta(hours=3),
+                source_factory=lambda _: failing)
+            self.assertEqual(1, failing.fetch_with_state.call_count)
+            failing.fetch_with_state.side_effect = SourceError("HTTP 403")
+            for offset in (timedelta(hours=8, seconds=1), timedelta(hours=8, minutes=15, seconds=1)):
+                run(config, state, None, respect_intervals=True, run_at=moment+offset,
+                    source_factory=lambda _: failing)
+            self.assertEqual("2026-10-07T00:15:01+00:00", state.load("_status")["retry_after"]["x"])
+
     def test_long_outage_recovery_flags_unverified_history_once(self):
         source = self.source(options={"interval_minutes": 10})
         healthy = Mock()
@@ -371,6 +392,29 @@ class CoreTests(unittest.TestCase):
                 respect_intervals=True, run_at=now + timedelta(minutes=10),
                 source_factory=lambda _: healthy)
             self.assertEqual({}, state.load("_status")["recovery_gaps"])
+            self.assertEqual({"x": {"first_unverified_at": previous.isoformat(),
+                                   "last_recovered_at": now.isoformat(), "incidents": 1}},
+                             state.load("_status")["historical_gap_windows"])
+            # A crash after source-state saving but before aggregate status
+            # saving cannot erase the already committed recovery history.
+            private = state.load("_status")
+            private.pop("historical_gap_windows")
+            state.save("_status", private)
+            run(Config((source,)), state, None, respect_intervals=True,
+                run_at=now+timedelta(minutes=11), source_factory=lambda _: healthy)
+            self.assertEqual(1, state.load("_status")["historical_gap_windows"]["x"]["incidents"])
+            # A later failure and recovery extends the record rather than erasing it.
+            failing = Mock()
+            failing.fetch_with_state.side_effect = SourceError("synthetic")
+            run(Config((source,)), state, None, run_at=now+timedelta(hours=1),
+                source_factory=lambda _: failing)
+            recovered = now+timedelta(hours=30)
+            run(Config((source,)), state, None, run_at=recovered, source_factory=lambda _: healthy)
+            gap = state.load("_status")["historical_gap_windows"]["x"]
+            self.assertEqual(previous.isoformat(), gap["first_unverified_at"])
+            self.assertEqual(recovered.isoformat(), gap["last_recovered_at"])
+            self.assertEqual(2, gap["incidents"])
+
 
     def test_source_failure_does_not_discard_other_successful_source_state(self):
         healthy = Mock()

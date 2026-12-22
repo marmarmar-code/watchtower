@@ -11,7 +11,7 @@ from . import revisions
 from .notifier import Notifier, format_slack_entries
 from .state import StateStore
 from .delivery import pending, prepare, deliver, record_history
-from .sources.common import Source
+from .sources.common import Source, SourceError, HttpRequestBudget
 from .sources.regjeringen import RegjeringenSource
 from .sources.stortinget import StortingetSource
 from .sources.konkurransetilsynet import KonkurransetilsynetSource
@@ -91,19 +91,19 @@ SOURCE_TYPES: dict[str, type[Source]] = {
     "patentstyret": PatentstyretSource,
 }
 
-_STATUS_FIELDS = ("checked_sources", "baselined_sources", "alerts", "errors", "error_streaks", "warnings", "retry_after", "error_since", "recovery_gaps")
+_STATUS_FIELDS = ("checked_sources", "baselined_sources", "alerts", "errors", "error_streaks", "warnings", "retry_after", "error_since", "recovery_gaps", "historical_gap_windows")
 _LAST_CHECKED_FIELD = "last_checked_at"
 DEFAULT_SOURCE_INTERVAL_MINUTES = 60
 MAX_DETAILED_ALERTS_PER_RUN = 32
 
 
-def failure_retry_minutes(streak: int) -> int:
+def failure_retry_minutes(streak: int, interval_minutes: int = 60) -> int:
     """Poll an unhealthy source less often without disabling it."""
     if streak <= 1:
         return 5
     if streak == 2:
         return 15
-    return 60
+    return max(60, interval_minutes)
 
 
 
@@ -410,7 +410,21 @@ def run(
     }
     warnings: dict[str, list[str]] = {}
     recovery_gaps: dict[str, int] = {}
+    # Preserve evidence of historical gaps beyond the one-run notification.
+    # Keep bounded per-source history as an envelope and a count; it is not
+    # proof of lost events or proof that every point in the envelope was down.
+    prior_gaps = previous_status.get("historical_gap_windows", {})
+    if not isinstance(prior_gaps, dict) or any(
+        not isinstance(value, dict)
+        or not isinstance(value.get("first_unverified_at"), str)
+        or not isinstance(value.get("last_recovered_at"), str)
+        or type(value.get("incidents")) is not int or value["incidents"] < 1
+        for value in prior_gaps.values()
+    ):
+        raise ValueError("invalid private historical gap history")
+    historical_gaps = dict(prior_gaps)
     staged: dict[str, dict] = {}
+    request_budget = HttpRequestBudget()
     started_at = run_at or datetime.now(timezone.utc)
     if started_at.tzinfo is None:
         started_at = started_at.replace(tzinfo=timezone.utc)
@@ -421,6 +435,20 @@ def run(
             continue
         try:
             old_state = state.load(source_config.id)
+            # Source state is committed with the successful snapshot before
+            # the aggregate status. Recover its history if a run died between
+            # those writes. A later successful poll must not erase evidence.
+            saved_gap = (old_state or {}).get("historical_gap")
+            if saved_gap is not None:
+                if (not isinstance(saved_gap, dict)
+                        or not isinstance(saved_gap.get("first_unverified_at"), str)
+                        or not isinstance(saved_gap.get("last_recovered_at"), str)
+                        or type(saved_gap.get("incidents")) is not int
+                        or saved_gap["incidents"] < 1):
+                    raise ValueError("invalid private source gap history")
+                previous_gap = historical_gaps.get(source_config.id, {})
+                if saved_gap["last_recovered_at"] >= previous_gap.get("last_recovered_at", ""):
+                    historical_gaps[source_config.id] = saved_gap
             evaluation_state = _state_for_evaluation(source_config, old_state)
             if old_state and old_state.get("coverage_warnings"):
                 warnings[source_config.id] = old_state["coverage_warnings"]
@@ -432,6 +460,8 @@ def run(
             ):
                 continue
             source = source_factory(source_config)
+            if isinstance(source, Source):
+                source.request_budget = request_budget
             items = source.fetch_with_state(old_state)
             source_warnings = list(getattr(source, "coverage_warnings", []))
             checked += 1
@@ -460,8 +490,20 @@ def run(
                             )
                             if missing_hours >= 24:
                                 recovery_gaps[source_config.id] = missing_hours
+                                prior_gap = historical_gaps.get(source_config.id, {})
+                                # Finalization after a crash can repeat the
+                                # same recovery. Do not increment it twice.
+                                if prior_gap.get("last_recovered_at") != checked_at:
+                                    historical_gaps[source_config.id] = {
+                                        "first_unverified_at": prior_gap.get(
+                                            "first_unverified_at", last_success.astimezone(timezone.utc).isoformat(timespec="seconds")),
+                                        "last_recovered_at": checked_at,
+                                        "incidents": prior_gap.get("incidents", 0) + 1,
+                                    }
                     except ValueError:
                         pass
+            if source_config.id in historical_gaps:
+                next_state["historical_gap"] = historical_gaps[source_config.id]
             errors.pop(source_config.id, None)
             error_streaks.pop(source_config.id, None)
             retry_after.pop(source_config.id, None)
@@ -481,11 +523,15 @@ def run(
                 error_streaks[source_config.id] = 1
             errors[source_config.id] = error
             error_since.setdefault(source_config.id, checked_at)
-            retry_after[source_config.id] = (
-                started_at + timedelta(minutes=failure_retry_minutes(
-                    error_streaks[source_config.id]
-                ))
-            ).isoformat(timespec="seconds")
+            deadline = started_at + timedelta(minutes=failure_retry_minutes(
+                error_streaks[source_config.id], source_interval_minutes(source_config)
+            ))
+            if isinstance(exc, SourceError) and exc.retry_not_before is not None:
+                deadline = max(deadline, exc.retry_not_before)
+            # Round up if the server's deadline carries fractional seconds.
+            if deadline.microsecond:
+                deadline = deadline.replace(microsecond=0) + timedelta(seconds=1)
+            retry_after[source_config.id] = deadline.isoformat(timespec="seconds")
 
     alerts = _unique_web_link_alerts(alerts)
     alerts = _suppress_recent_replays(state, alerts, at=started_at)
@@ -498,7 +544,7 @@ def run(
         "baselined_sources": baselined, "alerts": len(alerts),
         "errors": errors, "error_streaks": error_streaks,
         "retry_after": retry_after, "error_since": error_since,
-        "recovery_gaps": recovery_gaps, "warnings": warnings,
+        "recovery_gaps": recovery_gaps, "historical_gap_windows": historical_gaps, "warnings": warnings,
     }
     if alerts:
         if notifier is None:
