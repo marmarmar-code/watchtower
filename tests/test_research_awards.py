@@ -275,10 +275,74 @@ class ResearchAwardsTests(unittest.TestCase):
             self.assertIn(f'https://www.forskningsradet.no/utlysninger/2026/c{old_index}/', checked)
         self.assertEqual(7, len(state['source_state']['records']['rows']))
 
+    def test_opt_in_rolling_year_preserves_scope_and_notifies_first_next_year_result(self):
+        from datetime import datetime, timezone
+        from unittest.mock import patch
+        from tests.test_change_sources import poll
+        def call(year, name):
+            return ('Se Resultat', f'/utlysninger/{year}/{name}/', 'status--result-is-published')
+        def p(i):
+            return html(values=[str(i), 'Org', f'Grant {i}', '', '100', 'date'])
+        prev, new = call(2026, 'old'), call(2027, 'new')
+        with patch('watchtower.sources.research_awards.datetime', wraps=datetime) as clock:
+            clock.now.return_value = datetime(2026, 12, 23, tzinfo=timezone.utc)
+            original = discovery(listing([prev]), [p(1)])
+            state, _ = poll(original)
+            rolling = discovery(listing([prev, new]), [p(2), p(1)], rolling_discovery_years=True)
+            self.assertEqual(original.scope, rolling.scope)
+            state, alerts = poll(rolling, state)
+            self.assertEqual(['Grant 2'], [x.item.title for x in alerts])
+            self.assertEqual(2, len(state['source_state']['records']['rows']))
+            clock.now.return_value = datetime(2027, 1, 1, tzinfo=timezone.utc)
+            same = discovery(listing([prev, new]), [p(2), p(1)], rolling_discovery_years=True)
+            self.assertEqual(original.scope, same.scope)
+            state, alerts = poll(same, state)
+            self.assertFalse(alerts)
+            self.assertEqual(2, len(state['source_state']['records']['rows']))
+            clock.now.return_value = datetime(2028, 1, 1, tzinfo=timezone.utc)
+            expiry = discovery(listing([prev, new]), [p(2)], rolling_discovery_years=True)
+            state, alerts = poll(expiry, state)
+            self.assertFalse(alerts)
+            self.assertEqual([], expiry.coverage_warnings)
+            self.assertEqual(1, len(state['source_state']['records']['rows']))
+            self.assertEqual(1, len(state['source_state']['research_discovery']['queue']))
+
+    def test_retention_capacity_is_independent_of_poll_limit_and_scope(self):
+        from tests.test_change_sources import poll
+        cards = [('Se Resultat', f'/utlysninger/2026/{name}/', 'status--result-is-published')
+                 for name in ('a', 'b', 'c')]
+        def p(i):
+            return html(values=[str(i), 'Org', f'Grant {i}', '', '100', 'date'])
+        first = discovery(listing(cards), [p(1)], max_discovery_calls=1, max_records=2)
+        state, _ = poll(first)
+        for i in (2, 3):
+            next_source = discovery(listing(cards), [p(i)], max_discovery_calls=1,
+                                    max_records=2, max_retained_records=3)
+            self.assertEqual(first.scope, next_source.scope)
+            state, _ = poll(next_source, state)
+            self.assertEqual(2, next_source.get.call_count)
+        self.assertEqual(3, len(state['source_state']['records']['rows']))
+        with self.assertRaises(ValueError):
+            discovery(listing(cards), [], max_records=2, max_retained_records=1)
+
+    def test_rolling_discovery_requires_explicit_single_anchor(self):
+        for options in ({"rolling_discovery_years": "yes"},
+                        {"rolling_discovery_years": True, "discovery_years": [2025, 2026]},
+                        {"rolling_discovery_years": True, "discover_results": False}):
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                discovery(listing([]), [], **options)
+
     def test_notification_routing_preserves_rows_scope_and_history(self):
         from dataclasses import replace
         from tests.test_change_sources import poll
         from unittest.mock import patch
+        from datetime import datetime, timezone
+        # Equality here concerns persisted state, not which wall-clock
+        # second each synthetic poll happens to execute in.
+        clock_patch = patch('watchtower.sources.research_awards.datetime', wraps=datetime)
+        clock = clock_patch.start()
+        self.addCleanup(clock_patch.stop)
+        clock.now.return_value = datetime(2026, 12, 23, tzinfo=timezone.utc)
         url = 'https://www.forskningsradet.no/utlysninger/2026/first/'
         cards = [('Se Resultat', url, 'status--result-is-published')]
         plain = discovery(listing(cards), [html()])
