@@ -215,19 +215,48 @@ class ResearchAwardsTests(unittest.TestCase):
         with self.assertRaisesRegex(SourceError, 'retained results exceed'):
             poll(third, state)
         self.assertEqual(previous, state)
-        # Shrinking the published listing to one page is a full confirmed
-        # selection again. Removed calls are not "removed" journal events.
+        # A smaller discovery listing does not establish removal of
+        # earlier awards, or full coverage of previously listed pages.
         single = discovery(listing(cards[:1]), [p(1)], max_discovery_calls=1, max_records=2)
         state, alerts = poll(single, state)
         self.assertFalse(alerts)
-        self.assertEqual([], single.coverage_warnings)
-        self.assertEqual(1, len(state['source_state']['records']['rows']))
+        self.assertEqual(['research_previous_pages_unlisted'], single.coverage_warnings)
+        self.assertEqual(2, len(state['source_state']['records']['rows']))
         broken = deepcopy(state)
         broken['source_state']['research_discovery']['queue'] *= 2
         invalid = discovery(listing(cards[:1]), [p(1)], max_discovery_calls=1, max_records=2)
         with self.assertRaisesRegex(SourceError, 'Invalid private research discovery progress'):
             poll(invalid, broken)
         self.assertEqual(0, invalid.get.call_count)
+
+    def test_disappearing_call_and_row_retained_without_realert_or_false_freshness(self):
+        from tests.test_change_sources import poll
+        def card(name):
+            return ('Se Resultat', f'/utlysninger/2026/{name}/', 'status--result-is-published')
+        def p(i, title):
+            return html(values=[str(i), 'Org', title, '', '100', 'date'])
+        def make(cards, pages):
+            return discovery(listing(cards), pages)
+        a, b = card('a'), card('b')
+        state, alerts = poll(make([a, b], [p(1, 'One'), p(2, 'Two')]))
+        self.assertFalse(alerts)
+        disappearing = make([a], [p(3, 'Three')])
+        items = disappearing.fetch_with_state(state)
+        self.assertEqual(['Three'], [item.title for item in items])
+        from watchtower.engine import evaluate
+        state, alerts, _ = evaluate(disappearing.config, items, state, max_seen=3000)
+        state = disappearing.augment_state(state)
+        self.assertEqual(['Three'], [x.item.title for x in alerts])
+        self.assertEqual(['research_previous_pages_unlisted', 'research_previous_rows_absent'],
+                         disappearing.coverage_warnings)
+        self.assertEqual(3, len(state['source_state']['records']['rows']))
+        self.assertNotIn('https://www.forskningsradet.no/utlysninger/2026/b/',
+                         state['source_state']['research_discovery']['checked_at'])
+        returning = make([a, b], [p(2, 'Two changed'), p(1, 'One')])
+        state, alerts = poll(returning, state)
+        self.assertEqual(['Two changed'], [x.item.title for x in alerts])
+        self.assertEqual(['research_previous_rows_absent'], returning.coverage_warnings)
+        self.assertEqual(3, len(state['source_state']['records']['rows']))
 
     def test_batch_prioritizes_new_calls_without_starving_existing_queue(self):
         from tests.test_change_sources import poll
