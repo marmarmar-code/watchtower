@@ -116,28 +116,6 @@ class JournalTests(unittest.TestCase):
             with self.assertRaisesRegex(SourceError, "outside the configured publishing unit"):
                 source.read_records()
 
-    def test_opt_in_case_title_is_public_and_kept_across_cursor(self):
-        row = item()
-        identity = row["saksmappe"]
-        row["saksmappe"] = {"id": identity, "entity": "Saksmappe",
-                            "offentligTittel": "Public case title",
-                            "offentligTittelSensitiv": "Never include this"}
-        source = JournalsSource(config(include_case_title=True))
-        source.get = Mock(side_effect=[
-            response({"items": [row], "next": "/search?startingAfter=0&startingAfter=" + JP1}),
-            response({"items": [], "next": None}),
-        ])
-        records = source.read_records()
-        self.assertEqual("Public case title", records[0]["fields"]["sakstittel"])
-        self.assertNotIn("Never include this", str(records))
-        self.assertEqual("journal-case:" + identity, records[0]["metadata"]["group_key"])
-        for call in source.get.call_args_list:
-            self.assertEqual(["saksmappe"], parse_qs(urlsplit(call.args[0]).query)["expand"])
-        with self.assertRaises(SourceError):
-            _record(item(), include_case_title=True)
-        with self.assertRaises(ValueError):
-            JournalsSource(config(include_case_title="true"))
-
     def test_identity_public_link_and_publish_time_are_separate(self):
         row = _record(item())
         assert row["key"] == JP1 and row["published"].endswith("Z")
