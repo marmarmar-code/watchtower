@@ -135,16 +135,30 @@ class ResearchAwardsSource(SnapshotSource):
         self.coverage_warnings = []
         try:
             items = super().fetch_with_state(previous)
-            # Retain the actual last accepted rows for unvisited pages, not
-            # cached copies presented as fresh observations. In particular,
-            # preserve pending confirmation state and avoid false new alerts.
+            # The listing is a discovery surface, not an authoritative
+            # inventory of all historical awards. It can omit previously
+            # listed pages; neither absence there nor absence in a table
+            # confirms that an award was withdrawn. Preserve last accepted
+            # rows (including pending confirmation progress) without emitting
+            # them as fresh observations.
             selected = set(self._batch["selected"])
-            unvisited = set(self._batch["all_urls"]) - selected
+            listed = set(self._batch["all_urls"])
             current = self._next["rows"]
+            unlisted_pages = set()
+            missing_rows = False
             for key, value in old_rows.items():
-                row = value.get("row", {})
-                if row.get("url") in unvisited:
-                    current[key] = value
+                if key in current:
+                    continue
+                url = value.get("row", {}).get("url")
+                if url not in listed:
+                    unlisted_pages.add(url)
+                elif url in selected:
+                    missing_rows = True
+                current[key] = value
+            if unlisted_pages:
+                self.coverage_warnings.append("research_previous_pages_unlisted")
+            if missing_rows:
+                self.coverage_warnings.append("research_previous_rows_absent")
             if len(current) > self.max_records:
                 raise SourceError("Forskningsrådet retained results exceed max_records")
             self._next_discovery = self._batch["next"]
