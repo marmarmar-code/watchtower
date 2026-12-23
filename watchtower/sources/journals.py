@@ -12,6 +12,7 @@ from .common import SourceError
 DEFAULT_URL = "https://api.einnsyn.no/search"
 PUBLIC_SEARCH_URL = "https://einnsyn.no/search"
 _ID = re.compile(r"^jp_[0-9a-hjkmnp-tv-z]{26}$")
+_ENHET_ID = re.compile(r"^enh_[0-9a-hjkmnp-tv-z]{26}$")
 _REFERENCE = re.compile(r"^[a-z]+_[0-9a-hjkmnp-tv-z]{26}$")
 
 
@@ -30,14 +31,22 @@ class JournalsSource(SnapshotSource):
         self.query = _optional_text(config.options.get("query"))
         self.part = _optional_text(config.options.get("korrespondansepart_navn"))
         self.title = _optional_text(config.options.get("tittel"))
+        self.unit = _optional_text(config.options.get("administrativ_enhet"))
+        self.include_case_title = config.options.get("include_case_title", False)
+        if not isinstance(self.include_case_title, bool):
+            raise ValueError("include_case_title must be boolean")
+        if self.include_case_title:
+            self.field_labels = {"sakstittel": "Offentlig sakstittel", **self.field_labels}
+        if "administrativ_enhet" in config.options and not _ENHET_ID.fullmatch(self.unit):
+            raise ValueError("administrativ_enhet must be an official eInnsyn Enhet ID")
         self.title_queries = strings(config.options.get("title_queries", []), "title_queries", empty=True)
         if self.title and self.title_queries:
             raise ValueError("journals accepts tittel or title_queries, not both")
         if len(self.title_queries) > 60:
             raise ValueError("journals title_queries is limited to 60 searches")
         self.lookback_days = integer(config.options.get("lookback_days", 14), "lookback_days", 1, 366)
-        if not any((self.query, self.part, self.title, self.title_queries)):
-            raise ValueError("journals requires an explicit query, party or title")
+        if not any((self.query, self.part, self.title, self.title_queries, self.unit)):
+            raise ValueError("journals requires an explicit query, party, title or unit")
 
     def read_records(self):
         today = datetime.now(timezone.utc).date()
@@ -68,7 +77,11 @@ class JournalsSource(SnapshotSource):
             items = payload.get("items")
             if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
                 raise SourceError("eInnsyn response lacks a valid items array")
-            rows.extend(_record(item) for item in items)
+            # The unit filter is deliberately exact: a response containing
+            # a different or absent publishing unit is not a validated result.
+            if self.unit and any(item.get("administrativEnhetObjekt") != self.unit for item in items):
+                raise SourceError("eInnsyn result is outside the configured publishing unit")
+            rows.extend(_record(item, include_case_title=self.include_case_title) for item in items)
             if len(rows) > self.max_records:
                 raise SourceError("eInnsyn exceeded max_records; narrow the query")
             next_url = payload.get("next")
@@ -84,17 +97,19 @@ class JournalsSource(SnapshotSource):
             "publisertDatoFrom": (today - timedelta(days=self.lookback_days)).isoformat(),
             "publisertDatoTo": today.isoformat(),
         }
-        for key, value in (("query", self.query), ("korrespondansepartNavn", self.part), ("tittel", self.title if title is None else title)):
+        if self.include_case_title:
+            params["expand"] = "saksmappe"
+        for key, value in (("query", self.query), ("korrespondansepartNavn", self.part), ("tittel", self.title if title is None else title), ("administrativEnhet", self.unit)):
             if value:
                 params[key] = value
         return params
 
     def describe_change(self, name, before, after):
-        labels = {"offentligTittel": "Offentlig tittel", "journalposttype": "Journalposttype", "journaldato": "Journaldato"}
+        labels = {"offentligTittel": "Offentlig tittel", "journalposttype": "Journalposttype", "journaldato": "Journaldato", "sakstittel": "Offentlig sakstittel"}
         return f"{labels[name]}: {before or 'ikke oppgitt'} → {after or 'ikke oppgitt'}"
 
 
-def _record(row):
+def _record(row, *, include_case_title=False):
     identity = row.get("id")
     if not isinstance(identity, str) or not _ID.fullmatch(identity):
         raise SourceError("eInnsyn item lacks a valid journalpost id")
@@ -115,8 +130,17 @@ def _record(row):
     post_type = row.get("journalposttype")
     if post_type is not None and (not isinstance(post_type, str) or not post_type.strip()):
         raise SourceError("eInnsyn journalposttype is invalid")
+    case = row.get("saksmappe")
+    case_title = None
+    if include_case_title and case is not None:
+        if (not isinstance(case, dict) or case.get("entity") != "Saksmappe"
+                or not isinstance(case.get("id"), str) or not re.fullmatch(r"sm_[0-9a-hjkmnp-tv-z]{26}", case["id"])
+                or not isinstance(case.get("offentligTittel"), str) or not case["offentligTittel"].strip()):
+            raise SourceError("eInnsyn expanded case lacks public title or identity")
+        case_title = case["offentligTittel"].strip()
+        case = case["id"]
     for name in ("saksmappe", "administrativEnhetObjekt"):
-        value = row.get(name)
+        value = case if name == "saksmappe" else row.get(name)
         if value is not None and (not isinstance(value, str) or not _REFERENCE.fullmatch(value)):
             raise SourceError(f"eInnsyn {name} reference is invalid")
     parties = row.get("korrespondansepart")
@@ -124,9 +148,10 @@ def _record(row):
         raise SourceError("eInnsyn korrespondansepart references are invalid")
     fields = {"offentligTittel": title.strip(), "journalposttype": post_type, "journaldato": journal_date}
     metadata = {}
-    case_id = row.get("saksmappe")
-    if isinstance(case_id, str) and case_id:
-        metadata["group_key"] = "journal-case:" + case_id
+    if include_case_title:
+        fields["sakstittel"] = case_title
+    if isinstance(case, str) and case:
+        metadata["group_key"] = "journal-case:" + case
     return {"key": identity, "title": title.strip(),
             "url": _public_journalpost_url(title),
             "published": published, "fields": fields, "metadata": metadata}
