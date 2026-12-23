@@ -336,6 +336,13 @@ class ResearchAwardsTests(unittest.TestCase):
         from dataclasses import replace
         from tests.test_change_sources import poll
         from unittest.mock import patch
+        from datetime import datetime, timezone
+        # Equality here concerns persisted state, not which wall-clock
+        # second each synthetic poll happens to execute in.
+        clock_patch = patch('watchtower.sources.research_awards.datetime', wraps=datetime)
+        clock = clock_patch.start()
+        self.addCleanup(clock_patch.stop)
+        clock.now.return_value = datetime(2026, 12, 23, tzinfo=timezone.utc)
         url = 'https://www.forskningsradet.no/utlysninger/2026/first/'
         cards = [('Se Resultat', url, 'status--result-is-published')]
         plain = discovery(listing(cards), [html()])
