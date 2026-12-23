@@ -60,6 +60,13 @@ def _result_table(raw):
     return header[4].strip(), rows
 
 
+def _year_outside_scope(url, years):
+    if not isinstance(url, str):
+        return False
+    match = re.fullmatch(r"/utlysninger/(\d{4})/[^/]+/", urlparse(url).path)
+    return bool(match and int(match.group(1)) not in years)
+
+
 def _result_rows(raw):
     """Backward-compatible parser result for the established explicit-page contract."""
     return _result_table(raw)[1]
@@ -74,24 +81,45 @@ class ResearchAwardsSource(SnapshotSource):
             if (parsed.hostname != 'www.forskningsradet.no' or parsed.query or parsed.fragment
                     or not re.fullmatch(r'/utlysninger/\d{4}/[^/]+/', parsed.path)):
                 raise ValueError('suppress_call_urls requires exact official call URLs')
-        # Route notifications without changing selected records or existing scope.
+        # The rolling option extends a single configured starting year with
+        # a stable scope; it must not quietly reset accepted record history
+        # at the calendar transition. The explicit year remains the anchor.
+        rolling = config.options.get('rolling_discovery_years', False)
+        if not isinstance(rolling, bool):
+            raise ValueError('rolling_discovery_years must be boolean')
         snapshot_config = replace(config, options={
-            key: value for key, value in config.options.items() if key != 'suppress_call_urls'})
+            key: value for key, value in config.options.items()
+            if key not in {'suppress_call_urls', 'rolling_discovery_years', 'max_retained_records'}})
         super().__init__(snapshot_config, *args, **kwargs)
         self.config = config
         self.discovery = config.options.get('discover_results', False)
         if not isinstance(self.discovery, bool):
             raise ValueError('discover_results must be boolean')
         self.urls = tuple(public_url(url) for url in config.urls)
+        if (rolling or 'max_retained_records' in config.options) and not self.discovery:
+            raise ValueError('rolling_discovery_years and max_retained_records require discovery mode')
         if self.discovery:
             if self.urls:
                 raise ValueError('Discovery mode uses the fixed official result listing, not explicit urls')
             years = config.options.get('discovery_years')
             if (not isinstance(years, list) or not years or len(years) > 3
-                    or any(type(year) is not int or not 2023 <= year <= datetime.now().year for year in years)
+                    or any(type(year) is not int or not 2023 <= year <= datetime.now(timezone.utc).year for year in years)
                     or len(years) != len(set(years))):
                 raise ValueError('discovery_years must contain 1-3 unique years from 2023 through the current year')
-            self.discovery_years = set(years)
+            if rolling:
+                if len(years) != 1:
+                    raise ValueError('rolling_discovery_years requires a single starting year')
+                # Keep the current and preceding calendar year (not earlier
+                # than the anchor); also allow already-published results for
+                # the upcoming call year. Never fetch unmarked call pages.
+                current_year = datetime.now(timezone.utc).year
+                self.discovery_years = set(range(max(years[0], current_year - 1), current_year + 2))
+            else:
+                self.discovery_years = set(years)
+            # Independent bounded history capacity; raising the retention
+            # limit does not expand the number of pages or rows fetched per poll.
+            self.max_retained_records = integer(config.options.get('max_retained_records', self.max_records),
+                                                'max_retained_records', self.max_records, 10000)
             self.max_discovery_calls = integer(config.options.get('max_discovery_calls', 10),
                                                'max_discovery_calls', 1, 30)
             integer(config.options.get('max_listing_pages', 1), 'max_listing_pages', 1, 1)
@@ -150,6 +178,10 @@ class ResearchAwardsSource(SnapshotSource):
                 if key in current:
                     continue
                 url = value.get("row", {}).get("url")
+                if _year_outside_scope(url, self.discovery_years):
+                    # Deliberate expiry of an old calendar selection, not
+                    # absence of a result within the active year window.
+                    continue
                 if url not in listed:
                     unlisted_pages.add(url)
                 elif url in selected:
@@ -159,8 +191,8 @@ class ResearchAwardsSource(SnapshotSource):
                 self.coverage_warnings.append("research_previous_pages_unlisted")
             if missing_rows:
                 self.coverage_warnings.append("research_previous_rows_absent")
-            if len(current) > self.max_records:
-                raise SourceError("Forskningsrådet retained results exceed max_records")
+            if len(current) > self.max_retained_records:
+                raise SourceError("Forskningsrådet retained results exceed max_retained_records")
             self._next_discovery = self._batch["next"]
             return items
         finally:
