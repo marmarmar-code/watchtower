@@ -91,6 +91,53 @@ class JournalTests(unittest.TestCase):
         assert query["publisertDatoFrom"] and query["publisertDatoTo"]
 
 
+    def test_unit_only_search_keeps_exact_scope_across_pages(self):
+        unit = item()["administrativEnhetObjekt"]
+        source = JournalsSource(config(query=None, administrativ_enhet=unit, limit=2))
+        source.get = Mock(side_effect=[
+            response({"items": [item()], "next": "/search?administrativEnhet=wrong&startingAfter=0&startingAfter=" + JP1}),
+            response({"items": [item(JP2)], "next": None}),
+        ])
+        self.assertEqual(2, len(source.read_records()))
+        for call in source.get.call_args_list:
+            query = parse_qs(urlsplit(call.args[0]).query)
+            self.assertEqual([unit], query["administrativEnhet"])
+            self.assertNotIn("query", query)
+
+    def test_unit_filter_rejects_invalid_configuration_and_wrong_publisher(self):
+        for bad in ("", "name", "jp_01m27vjtc0ee9afdp2w7ksgffy", ["enh_01j73r5z2dep1vfvmzxr3f0cn9"]):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                JournalsSource(config(query=None, administrativ_enhet=bad))
+        unit = item()["administrativEnhetObjekt"]
+        source = JournalsSource(config(query=None, administrativ_enhet=unit))
+        for other in (None, "enh_01j73r5z2dep1vfvmzxr3f0cn8"):
+            row = item(); row["administrativEnhetObjekt"] = other
+            source.get = Mock(return_value=response({"items": [row], "next": None}))
+            with self.assertRaisesRegex(SourceError, "outside the configured publishing unit"):
+                source.read_records()
+
+    def test_opt_in_case_title_is_public_and_kept_across_cursor(self):
+        row = item()
+        identity = row["saksmappe"]
+        row["saksmappe"] = {"id": identity, "entity": "Saksmappe",
+                            "offentligTittel": "Public case title",
+                            "offentligTittelSensitiv": "Never include this"}
+        source = JournalsSource(config(include_case_title=True))
+        source.get = Mock(side_effect=[
+            response({"items": [row], "next": "/search?startingAfter=0&startingAfter=" + JP1}),
+            response({"items": [], "next": None}),
+        ])
+        records = source.read_records()
+        self.assertEqual("Public case title", records[0]["fields"]["sakstittel"])
+        self.assertNotIn("Never include this", str(records))
+        self.assertEqual("journal-case:" + identity, records[0]["metadata"]["group_key"])
+        for call in source.get.call_args_list:
+            self.assertEqual(["saksmappe"], parse_qs(urlsplit(call.args[0]).query)["expand"])
+        with self.assertRaises(SourceError):
+            _record(item(), include_case_title=True)
+        with self.assertRaises(ValueError):
+            JournalsSource(config(include_case_title="true"))
+
     def test_identity_public_link_and_publish_time_are_separate(self):
         row = _record(item())
         assert row["key"] == JP1 and row["published"].endswith("Z")
