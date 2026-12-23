@@ -117,7 +117,7 @@ class ResearchAwardsSource(SnapshotSource):
             else:
                 self.discovery_years = set(years)
             # Independent bounded history capacity; raising the retention
-            # limit does not expand the number of pages or rows fetched per poll.
+            # limit does not raise the per-poll page or row limit.
             self.max_retained_records = integer(config.options.get('max_retained_records', self.max_records),
                                                 'max_retained_records', self.max_records, 10000)
             self.max_discovery_calls = integer(config.options.get('max_discovery_calls', 10),
