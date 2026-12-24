@@ -1,4 +1,6 @@
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+import json
 from pathlib import Path
 from unittest.mock import Mock
 import unittest
@@ -6,7 +8,7 @@ import unittest
 from tests.test_change_sources import poll, response
 from watchtower.config import FilterRule, SourceConfig
 from watchtower.sources.common import SourceError
-from watchtower.sources.parliament_vote_discovery import ParliamentVoteDiscoverySource, _votes
+from watchtower.sources.parliament_vote_discovery import ParliamentVoteDiscoverySource, _votes, _proposals
 
 NS = 'xmlns="http://data.stortinget.no"'
 
@@ -64,6 +66,22 @@ def votes(case=100, vote_id=700, topic="Forslaget", adopted="true"):
       <antall_for>90</antall_for><antall_mot>70</antall_mot><antall_ikke_tilstede>9</antall_ikke_tilstede>
       <votering_resultat_type>manuell</votering_resultat_type></sak_votering>'''
     return f'<sak_votering_oversikt {NS}><sak_id>{case}</sak_id><sak_votering_liste>{row}</sak_votering_liste></sak_votering_oversikt>'
+
+def proposals(vote_id, text="Relevant transport proposal"):
+    body = f"<forslag_tekst>{text}</forslag_tekst>"
+    return (f'<voteringsforslag_oversikt {NS}><votering_id>{vote_id}</votering_id>'
+            f'<voteringsforslag_liste><voteringsforslag><forslag_id>40001</forslag_id>{body}'
+            '</voteringsforslag></voteringsforslag_liste></voteringsforslag_oversikt>')
+
+def combined_votes(ids):
+    rows = ''.join(votes(vote_id=i).split('<sak_votering_liste>')[1].split('</sak_votering_liste>')[0]
+                   for i in ids)
+    return f'<sak_votering_oversikt {NS}><sak_id>100</sak_id><sak_votering_liste>{rows}</sak_votering_liste></sak_votering_oversikt>'
+
+def selective(replies):
+    s = source(replies)
+    s.config = replace(s.config, filters=FilterRule(include_any=("transport",)), alert_on_update=True)
+    return s
 
 
 class ParliamentVoteDiscoveryTests(unittest.TestCase):
@@ -173,6 +191,81 @@ class ParliamentVoteDiscoveryTests(unittest.TestCase):
             source([sessions(), meetings(), agenda(), duplicate]).read_records()
         invalid = votes(vote_id=0)
         with self.assertRaises(SourceError): source([sessions(), meetings(), agenda(), invalid]).read_records()
+
+    def test_context_for_new_unmatched_vote_not_legacy_or_seen(self):
+        baseline = selective([sessions(), meetings(), agenda(), votes()])
+        state, alerts = poll(baseline)
+        self.assertFalse(alerts)
+        self.assertEqual(4, baseline.get.call_count)
+        new = selective([sessions(), meetings(), agenda(), combined_votes([700,701]), proposals(701)])
+        state, alerts = poll(new, state)
+        self.assertEqual(1, len(alerts))
+        self.assertIn("701", alerts[0].item.title)
+        self.assertIn("transport", alerts[0].item.text)
+        repeated = selective([sessions(), meetings(), agenda(), combined_votes([700,701])])
+        state, alerts = poll(repeated, state)
+        self.assertFalse(alerts)
+        self.assertEqual(4, repeated.get.call_count)
+
+    def test_pending_context_is_not_seen_until_checked_and_failed_request_rotates(self):
+        state, _ = poll(selective([sessions(), meetings(), agenda(), votes()]))
+        ids = list(range(700, 713))
+        many = selective([sessions(), meetings(), agenda(), combined_votes(ids),
+                          *[proposals(i, "Other proposal") for i in range(701,711)]])
+        state, alerts = poll(many, state)
+        self.assertFalse(alerts)
+        self.assertEqual(14, many.get.call_count)
+        self.assertEqual(["711", "712"], list(state["source_state"]["vote_proposals"]["pending"]))
+        self.assertEqual(11, len(state["seen"]))
+        self.assertIn("parliament_proposal_context_pending", many.coverage_warnings)
+        state = json.loads(json.dumps(state))
+        retry = selective([sessions(), meetings(), agenda(), combined_votes(ids),
+                           '<html/>', proposals(712)])
+        state, alerts = poll(retry, state)
+        self.assertEqual(1, len(alerts))
+        self.assertIn("712", alerts[0].item.title)
+        self.assertEqual(["711"], list(state["source_state"]["vote_proposals"]["pending"]))
+        # Pending context is retained even after the vote leaves the window.
+        finish = selective([sessions(), meetings(), agenda(), votes(), proposals(711)])
+        state, alerts = poll(finish, state)
+        self.assertEqual(1, len(alerts))
+        self.assertIn("711", alerts[0].item.title)
+        self.assertFalse(state["source_state"]["vote_proposals"]["pending"])
+        self.assertFalse(finish.coverage_warnings)
+
+    def test_already_matching_outcome_never_waits_for_context(self):
+        state, _ = poll(selective([sessions(), meetings(), agenda(), votes()]))
+        changed = selective([sessions(), meetings(), agenda(), votes(topic="Transport reform")])
+        state, alerts = poll(changed, state)
+        self.assertEqual(1, len(alerts))
+        self.assertEqual(4, changed.get.call_count)
+        self.assertFalse(changed.coverage_warnings)
+
+    def test_legacy_snapshot_is_not_replayed_when_context_support_arrives(self):
+        state, _ = poll(selective([sessions(), meetings(), agenda(), votes()]))
+        state["source_state"].pop("vote_proposals")
+        same = selective([sessions(), meetings(), agenda(), votes()])
+        _, alerts = poll(same, state)
+        self.assertFalse(alerts)
+        self.assertEqual(4, same.get.call_count)
+
+    def test_proposal_missing_text_has_visible_coverage_warning(self):
+        state, _ = poll(selective([sessions(), meetings(), agenda(), votes()]))
+        item = selective([sessions(), meetings(), agenda(), combined_votes([700,701]), proposals(701, "")])
+        state, alerts = poll(item, state)
+        self.assertFalse(alerts)
+        self.assertIn("parliament_proposal_text_missing", item.coverage_warnings)
+        next_source = selective([sessions(), meetings(), agenda(), combined_votes([700,701])])
+        state, alerts = poll(next_source, state)
+        self.assertFalse(alerts)
+        self.assertIn("parliament_proposal_text_missing", next_source.coverage_warnings)
+
+    def test_proposals_validate_echo_and_schema(self):
+        for raw in (proposals(702), proposals(701).replace("<forslag_id>40001", "<forslag_id>0"),
+                    proposals(701).replace("<forslag_tekst>", "<other>").replace("</forslag_tekst>", "</other>")):
+            s = source([raw])
+            with self.assertRaises(SourceError):
+                _proposals(s, "701")
 
     def test_configuration_rejects_urls_types_and_removals(self):
         invalid = [config(lookback_days=True), config(max_sessions=4), config(events=["removed"]),
