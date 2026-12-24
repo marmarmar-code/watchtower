@@ -218,7 +218,7 @@ class ParliamentVoteDiscoveryTests(unittest.TestCase):
         self.assertEqual(["711", "712"], list(state["source_state"]["vote_proposals"]["pending"]))
         self.assertEqual(11, len(state["seen"]))
         self.assertIn("parliament_proposal_context_pending", many.coverage_warnings)
-        state = json.loads(json.dumps(state))
+        state = json.loads(json.dumps(state, sort_keys=True))
         retry = selective([sessions(), meetings(), agenda(), combined_votes(ids),
                            '<html/>', proposals(712)])
         state, alerts = poll(retry, state)
@@ -232,6 +232,22 @@ class ParliamentVoteDiscoveryTests(unittest.TestCase):
         self.assertIn("711", alerts[0].item.title)
         self.assertFalse(state["source_state"]["vote_proposals"]["pending"])
         self.assertFalse(finish.coverage_warnings)
+
+    def test_failed_queue_rotation_survives_sorted_state_serialization(self):
+        state, _ = poll(selective([sessions(), meetings(), agenda(), votes()]))
+        ids = list(range(700, 713))
+        failed = selective([sessions(), meetings(), agenda(), combined_votes(ids),
+                            *['<html/>'] * 10])
+        state, alerts = poll(failed, state)
+        self.assertFalse(alerts)
+        self.assertEqual(["711", "712"], state["source_state"]["vote_proposals"]["order"][:2])
+        state = json.loads(json.dumps(state, sort_keys=True))
+        after = selective([sessions(), meetings(), agenda(), combined_votes(ids),
+                           proposals(711), proposals(712),
+                           *[proposals(i, "Other") for i in range(701,709)]])
+        state, alerts = poll(after, state)
+        self.assertEqual(2, len(alerts))
+        self.assertEqual(["709", "710"], state["source_state"]["vote_proposals"]["order"])
 
     def test_already_matching_outcome_never_waits_for_context(self):
         state, _ = poll(selective([sessions(), meetings(), agenda(), votes()]))

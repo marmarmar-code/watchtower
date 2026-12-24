@@ -109,13 +109,18 @@ class ParliamentVoteDiscoverySource(SnapshotSource):
         progress = saved.get("vote_proposals", {}) if same_scope else {}
         pending = progress.get("pending", {})
         incomplete = progress.get("incomplete", [])
+        order = progress.get("order", [])
         if (not isinstance(pending, dict) or not isinstance(incomplete, list)
+                or not isinstance(order, list)
+                or any(not isinstance(k, str) for k in order)
+                or len(order) != len(pending) or set(order) != set(pending)
                 or len(pending) > self.max_records * 2
                 or any(not isinstance(k, str) or not re.fullmatch(r"[1-9][0-9]{0,11}", k)
                        for k in [*pending, *incomplete])):
             raise SourceError("Invalid private voting context progress")
         queue = {}
-        for identifier, encoded in pending.items():
+        for identifier in order:
+            encoded = pending[identifier]
             try:
                 item = Item(**{**encoded, "alert_details": tuple(encoded["alert_details"])})
             except (TypeError, KeyError, ValueError) as exc:
@@ -177,7 +182,7 @@ class ParliamentVoteDiscoverySource(SnapshotSource):
         if incomplete:
             self.coverage_warnings.append("parliament_proposal_text_missing")
         self._proposal_progress = {"pending": {k: asdict(v) for k, v in queue.items()},
-                                   "incomplete": sorted(incomplete)}
+                                   "order": list(queue), "incomplete": sorted(incomplete)}
         return list(output.values())
 
     def augment_state(self, state):
