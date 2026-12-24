@@ -1,14 +1,15 @@
 """Discover votes through official session, meeting and agenda lists."""
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
 import re
 import xml.etree.ElementTree as ET
 from urllib.parse import urlencode
 
-from .changes import SnapshotSource, document, integer
+from .changes import SnapshotSource, digest, document, integer
 from .common import SourceError
+from ..models import Item
 from .parliament_votes import NS, _boolean, _count, _text
 
 BASE = "https://data.stortinget.no/eksport/"
@@ -30,6 +31,7 @@ class ParliamentVoteDiscoverySource(SnapshotSource):
         self.max_meetings = integer(options.get("max_meetings", 40), "max_meetings", 1, 100)
         self.max_cases = integer(options.get("max_cases", 200), "max_cases", 1, 500)
         self.allow_empty = True
+        self._proposal_progress = None
         self.field_labels = {
             "topic": "Voteringstema",
             "adopted": "Vedtatt ifølge Stortinget", "for": "For", "against": "Mot",
@@ -93,6 +95,101 @@ class ParliamentVoteDiscoverySource(SnapshotSource):
                             "published": None, "case_ids": case_ids, "case_titles": case_titles,
                             "fields": fields})
         return records
+
+    def fetch_with_state(self, previous):
+        """Check proposal context for otherwise unmatched new voting records.
+
+        Keep the original outcome fingerprint and do not mark a deferred
+        event seen before its context is checked. A quiet legacy baseline,
+        unchanged outcomes and already matched alerts need no extra requests.
+        """
+        previous = previous or {}
+        saved = previous.get("source_state", {})
+        same_scope = saved.get("records", {}).get("scope") == self.scope
+        progress = saved.get("vote_proposals", {}) if same_scope else {}
+        pending = progress.get("pending", {})
+        incomplete = progress.get("incomplete", [])
+        order = progress.get("order", [])
+        if (not isinstance(pending, dict) or not isinstance(incomplete, list)
+                or not isinstance(order, list)
+                or any(not isinstance(k, str) for k in order)
+                or len(order) != len(pending) or set(order) != set(pending)
+                or len(pending) > self.max_records * 2
+                or any(not isinstance(k, str) or not re.fullmatch(r"[1-9][0-9]{0,11}", k)
+                       for k in [*pending, *incomplete])):
+            raise SourceError("Invalid private voting context progress")
+        queue = {}
+        for identifier in order:
+            encoded = pending[identifier]
+            try:
+                item = Item(**{**encoded, "alert_details": tuple(encoded["alert_details"])})
+            except (TypeError, KeyError, ValueError) as exc:
+                raise SourceError("Invalid deferred voting record") from exc
+            if (item.source_id != self.config.id or item.key != "record:" + digest(identifier)
+                    or item.suppress_alert or not isinstance(item.fingerprint, str)):
+                raise SourceError("Invalid deferred voting identity")
+            queue[identifier] = item
+
+        items = super().fetch_with_state(previous)
+        by_key = {"record:" + digest(k): k for k in self._next["rows"]}
+        active_ids = set(by_key.values())
+        incomplete = set(incomplete) & active_ids
+        seen = previous.get("seen", {})
+        output = {}
+        for item in items:
+            identifier = by_key[item.key]
+            changed = seen.get(item.key) not in item.compatible_content_hashes()
+            is_candidate = (same_scope and previous.get("initialized") and changed
+                            and not item.suppress_alert
+                            and (item.key not in seen or self.config.alert_on_update))
+            if is_candidate:
+                incomplete.discard(identifier)
+                if self.config.filters.matches(item.searchable_text()):
+                    queue.pop(identifier, None)
+                else:
+                    # A newer accepted outcome for one identity supersedes
+                    # its pending one; preserve position for fair processing.
+                    queue[identifier] = item
+            if identifier not in queue:
+                output[item.key] = item
+
+        if len(queue) > self.max_records * 2:
+            raise SourceError("Deferred voting context exceeds capacity")
+
+        # Bound additional calls per poll, share the normal host limiter,
+        # and move failed requests to the tail to avoid starving newer ones.
+        for identifier in list(queue)[:10]:
+            item = queue.pop(identifier)
+            try:
+                texts, partial = _proposals(self, identifier)
+            except SourceError as exc:
+                queue[identifier] = item
+                if exc.retry_not_before is not None:
+                    break
+                continue
+            if partial:
+                incomplete.add(identifier)
+            if texts:
+                item = replace(item, text=item.text + "\n" + "\n".join(texts),
+                               alert_details=(*item.alert_details,
+                                   "Tilknyttede forslag: sammenhold teksten med voteringstemaet.",
+                                   BASE + "voteringsforslag?" + urlencode({"voteringid": identifier})))
+            output[item.key] = item
+
+        self.coverage_warnings = []
+        if queue:
+            self.coverage_warnings.append("parliament_proposal_context_pending")
+        if incomplete:
+            self.coverage_warnings.append("parliament_proposal_text_missing")
+        self._proposal_progress = {"pending": {k: asdict(v) for k, v in queue.items()},
+                                   "order": list(queue), "incomplete": sorted(incomplete)}
+        return list(output.values())
+
+    def augment_state(self, state):
+        state = super().augment_state(state)
+        if self._proposal_progress is not None:
+            state["source_state"]["vote_proposals"] = self._proposal_progress
+        return state
 
     def _item(self, row, event, details, suppress):
         item = super()._item(row, event, details, suppress)
@@ -232,6 +329,31 @@ def _votes(source, case_id):
     if len(result) != len({identifier for identifier, _ in result}):
         raise SourceError("Stortinget repeated a voting ID within one case")
     return result
+
+
+def _proposals(source, identifier):
+    root = _xml(source, "voteringsforslag", {"voteringid": identifier})
+    if _text(root, "votering_id") != identifier:
+        raise SourceError("Stortinget proposal response has the wrong voting ID")
+    rows = _one_list(root, "voteringsforslag_oversikt", "voteringsforslag_liste")
+    texts, ids = [], set()
+    partial = False
+    for row in rows:
+        if row.tag != NS + "voteringsforslag":
+            raise SourceError("Stortinget proposal schema changed")
+        proposal_id = _text(row, "forslag_id")
+        if not re.fullmatch(r"[1-9][0-9]{0,11}", proposal_id) or proposal_id in ids:
+            raise SourceError("Stortinget proposal ID is invalid or repeated")
+        ids.add(proposal_id)
+        fields = row.findall(NS + "forslag_tekst")
+        if len(fields) != 1 or len(fields[0]):
+            raise SourceError("Stortinget proposal text schema changed")
+        raw = (fields[0].text or "").strip()
+        if not raw or fields[0].get(XSI_NIL) == "true":
+            partial = True
+            continue
+        texts.append(raw)
+    return texts, partial
 
 
 def _timestamp(node, name):
