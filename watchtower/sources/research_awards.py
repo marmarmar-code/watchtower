@@ -169,8 +169,7 @@ class ResearchAwardsSource(SnapshotSource):
             # confirms that an award was withdrawn. Preserve last accepted
             # rows (including pending confirmation progress) without emitting
             # them as fresh observations.
-            selected = set(self._batch["selected"])
-            listed = set(self._batch["all_urls"])
+            listed = set(self._batch["listed_urls"])
             current = self._next["rows"]
             unlisted_pages = set()
             missing_rows = False
@@ -184,10 +183,10 @@ class ResearchAwardsSource(SnapshotSource):
                     continue
                 if url not in listed:
                     unlisted_pages.add(url)
-                elif url in selected:
+                if url in self._batch["successful"]:
                     missing_rows = True
                 current[key] = value
-            if unlisted_pages:
+            if unlisted_pages or set(self._batch["all_urls"]) - listed:
                 self.coverage_warnings.append("research_previous_pages_unlisted")
             if missing_rows:
                 self.coverage_warnings.append("research_previous_rows_absent")
@@ -207,6 +206,31 @@ class ResearchAwardsSource(SnapshotSource):
 
     def _select_batch(self, urls):
         prior = self._batch["prior"] or {}
+        listed = set(urls)
+        # A result card may disappear from a valid but changing listing.
+        # Retain official, previously discovered call URLs, even those not
+        # yet visited in a baseline batch. Never follow foreign/stale URLs.
+        previous_urls = list(dict.fromkeys([
+            *prior.get("queue", []),
+            *(value.get("row", {}).get("url")
+              for value in self._batch["old_rows"].values()),
+        ]))
+        remembered = []
+        for url in previous_urls:
+            if not isinstance(url, str):
+                raise SourceError("Invalid remembered result URL")
+            parsed = urlparse(url)
+            match = re.fullmatch(r"/utlysninger/(\d{4})/[^/]+/", parsed.path)
+            if (parsed.scheme != "https" or parsed.hostname != "www.forskningsradet.no"
+                    or parsed.netloc != "www.forskningsradet.no" or parsed.query
+                    or parsed.fragment or not match):
+                raise SourceError("Invalid remembered result URL")
+            if int(match.group(1)) in self.discovery_years:
+                remembered.append(url)
+        urls = tuple(dict.fromkeys([*urls, *remembered]))
+        # Bound queue growth even for pages containing no approved rows.
+        if len(urls) > max(100, self.max_retained_records):
+            raise SourceError("Forskningsrådet remembered calls exceed queue capacity")
         allowed = set(urls)
         queue = [url for url in prior.get("queue", []) if url in allowed]
         present = set(queue)
@@ -225,8 +249,6 @@ class ResearchAwardsSource(SnapshotSource):
         selected = ordered[:self.max_discovery_calls]
         checked = {url: stamp for url, stamp in prior.get("checked_at", {}).items()
                    if url in allowed}
-        stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
-        checked.update({url: stamp for url in selected})
         baseline_pending = set(urls) if self._batch["baseline"] else (
             set(prior.get("baseline_pending", [])) & allowed)
         if len(urls) > self.max_discovery_calls:
@@ -234,12 +256,12 @@ class ResearchAwardsSource(SnapshotSource):
             # snapshot. Surface this limitation without discarding results.
             self.coverage_warnings.append("research_discovery_batched")
         self._batch.update({
-            "all_urls": urls, "selected": selected,
+            "all_urls": urls, "listed_urls": listed, "selected": selected, "successful": set(),
             "baseline_pending": baseline_pending,
             "next": {"scope": self.scope,
                      "queue": ordered[self.max_discovery_calls:] + selected,
                      "checked_at": checked,
-                     "baseline_pending": sorted(baseline_pending - set(selected))},
+                     "baseline_pending": sorted(baseline_pending)},
         })
         return selected
 
@@ -257,7 +279,17 @@ class ResearchAwardsSource(SnapshotSource):
             elif len(urls) > self.max_discovery_calls:
                 raise SourceError('Forskningsrådet selected result calls exceed max_discovery_calls')
         for url in urls:
-            fifth_heading, result_rows = _result_table(document(self, url))
+            try:
+                fifth_heading, result_rows = _result_table(document(self, url))
+            except SourceError:
+                # An unlisted page can be removed upstream. Preserve its
+                # queue membership, last successful check and pending baseline
+                # without allowing it to block every currently listed page.
+                if self._batch is None or url in self._batch["listed_urls"]:
+                    raise
+                if "research_unlisted_pages_unavailable" not in self.coverage_warnings:
+                    self.coverage_warnings.append("research_unlisted_pages_unavailable")
+                continue
             fifth_field = FIFTH_COLUMNS[fifth_heading]
             for cells in result_rows:
                 if not isinstance(cells, list) or len(cells) != len(HEADERS) or any(not isinstance(cell, dict) for cell in cells):
@@ -288,6 +320,12 @@ class ResearchAwardsSource(SnapshotSource):
                     'outcome': 'Innvilget søknad'}})
                 if len(records) > self.max_records:
                     raise SourceError('Forskningsrådet results exceed max_records')
+            if self._batch is not None:
+                self._batch["successful"].add(url)
+                progress = self._batch["next"]
+                progress["checked_at"][url] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+                if url in progress["baseline_pending"]:
+                    progress["baseline_pending"].remove(url)
         return records
 
     def _discovered_urls(self):
