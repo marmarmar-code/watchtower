@@ -217,10 +217,11 @@ class ResearchAwardsTests(unittest.TestCase):
         self.assertEqual(previous, state)
         # A smaller discovery listing does not establish removal of
         # earlier awards, or full coverage of previously listed pages.
-        single = discovery(listing(cards[:1]), [p(1)], max_discovery_calls=1, max_records=2)
+        single = discovery(listing(cards[:1]), [b"<html>unavailable</html>"], max_discovery_calls=1, max_records=2)
         state, alerts = poll(single, state)
         self.assertFalse(alerts)
-        self.assertEqual(['research_previous_pages_unlisted'], single.coverage_warnings)
+        self.assertEqual(['research_discovery_batched', 'research_unlisted_pages_unavailable',
+                          'research_previous_pages_unlisted'], single.coverage_warnings)
         self.assertEqual(2, len(state['source_state']['records']['rows']))
         broken = deepcopy(state)
         broken['source_state']['research_discovery']['queue'] *= 2
@@ -240,23 +241,62 @@ class ResearchAwardsTests(unittest.TestCase):
         a, b = card('a'), card('b')
         state, alerts = poll(make([a, b], [p(1, 'One'), p(2, 'Two')]))
         self.assertFalse(alerts)
-        disappearing = make([a], [p(3, 'Three')])
+        disappearing = make([a], [p(3, 'Three'), b'<html>unavailable</html>'])
         items = disappearing.fetch_with_state(state)
         self.assertEqual(['Three'], [item.title for item in items])
         from watchtower.engine import evaluate
         state, alerts, _ = evaluate(disappearing.config, items, state, max_seen=3000)
         state = disappearing.augment_state(state)
         self.assertEqual(['Three'], [x.item.title for x in alerts])
-        self.assertEqual(['research_previous_pages_unlisted', 'research_previous_rows_absent'],
-                         disappearing.coverage_warnings)
+        self.assertEqual(['research_unlisted_pages_unavailable', 'research_previous_pages_unlisted',
+                          'research_previous_rows_absent'], disappearing.coverage_warnings)
         self.assertEqual(3, len(state['source_state']['records']['rows']))
-        self.assertNotIn('https://www.forskningsradet.no/utlysninger/2026/b/',
-                         state['source_state']['research_discovery']['checked_at'])
-        returning = make([a, b], [p(2, 'Two changed'), p(1, 'One')])
+        self.assertIn('https://www.forskningsradet.no/utlysninger/2026/b/',
+                      state['source_state']['research_discovery']['checked_at'])
+        returning = make([a, b], [p(1, 'One'), p(2, 'Two changed')])
         state, alerts = poll(returning, state)
         self.assertEqual(['Two changed'], [x.item.title for x in alerts])
         self.assertEqual(['research_previous_rows_absent'], returning.coverage_warnings)
         self.assertEqual(3, len(state['source_state']['records']['rows']))
+
+    def test_unlisted_pending_baseline_survives_failure_and_is_quiet_when_read(self):
+        from tests.test_change_sources import poll
+        a = ('Se Resultat', '/utlysninger/2026/a/', 'status--result-is-published')
+        b = ('Se Resultat', '/utlysninger/2026/b/', 'status--result-is-published')
+        url = 'https://www.forskningsradet.no/utlysninger/2026/b/'
+        def p(i, title):
+            return html(values=[str(i), 'Org', title, '', '100', 'date'])
+        state, _ = poll(discovery(listing([a, b]), [p(1, 'One')], max_discovery_calls=1))
+        failed = discovery(listing([a]), [b'<html>maintenance</html>'], max_discovery_calls=1)
+        state, alerts = poll(failed, state)
+        progress = state['source_state']['research_discovery']
+        self.assertIn(url, progress['baseline_pending'])
+        self.assertNotIn(url, progress['checked_at'])
+        self.assertFalse(alerts)
+        # The listed call still gets its turn after the failure.
+        state, alerts = poll(discovery(listing([a]), [p(1, 'One')], max_discovery_calls=1), state)
+        self.assertFalse(alerts)
+        recovered = discovery(listing([a]), [p(2, 'Two')], max_discovery_calls=1)
+        state, alerts = poll(recovered, state)
+        progress = state['source_state']['research_discovery']
+        self.assertIn(url, progress['checked_at'])
+        self.assertNotIn(url, progress['baseline_pending'])
+        self.assertFalse(alerts)
+        self.assertEqual(2, len(state['source_state']['records']['rows']))
+
+    def test_unlisted_known_call_keeps_rotating_and_detects_actual_change(self):
+        from tests.test_change_sources import poll
+        a = ('Se Resultat', '/utlysninger/2026/a/', 'status--result-is-published')
+        b = ('Se Resultat', '/utlysninger/2026/b/', 'status--result-is-published')
+        def p(i, title):
+            return html(values=[str(i), 'Org', title, '', '100', 'date'])
+        state, _ = poll(discovery(listing([a, b]), [p(1, 'One'), p(2, 'Two')]))
+        checked = discovery(listing([a]), [p(1, 'One'), p(2, 'Updated')])
+        state, alerts = poll(checked, state)
+        self.assertEqual(['Updated'], [a.item.title for a in alerts])
+        self.assertEqual(['research_previous_pages_unlisted'], checked.coverage_warnings)
+        _, alerts = poll(discovery(listing([a, b]), [p(1, 'One'), p(2, 'Updated')]), state)
+        self.assertFalse(alerts)
 
     def test_batch_prioritizes_new_calls_without_starving_existing_queue(self):
         from tests.test_change_sources import poll
