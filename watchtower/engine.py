@@ -479,16 +479,23 @@ def run(
             next_state["coverage_warnings"] = source_warnings
             # Recovery restores the current snapshot, but does not guarantee
             # every event published during a long interruption was retained.
-            if source_config.id in errors and old_state:
+            if old_state and not was_baseline:
                 raw_last_success = old_state.get(_LAST_CHECKED_FIELD)
                 if isinstance(raw_last_success, str):
                     try:
                         last_success = datetime.fromisoformat(raw_last_success.replace("Z", "+00:00"))
                         if last_success.tzinfo is not None:
-                            missing_hours = int(
-                                (started_at - last_success.astimezone(timezone.utc)).total_seconds() // 3600
-                            )
-                            if missing_hours >= 24:
+                            elapsed = started_at - last_success.astimezone(timezone.utc)
+                            # Missing two expected checks can leave a history gap
+                            # well before 24 hours on frequently polled sources.
+                            # Also detect a silent scheduler interruption even
+                            # when no failed source check was recorded. Keep the
+                            # legacy 24-hour ceiling for a recorded source failure.
+                            threshold = max(60, 2 * source_interval_minutes(source_config))
+                            if source_config.id in errors:
+                                threshold = min(24 * 60, threshold)
+                            if elapsed >= timedelta(minutes=threshold):
+                                missing_hours = int(elapsed.total_seconds() // 3600)
                                 recovery_gaps[source_config.id] = missing_hours
                                 prior_gap = historical_gaps.get(source_config.id, {})
                                 # Finalization after a crash can repeat the
