@@ -5,13 +5,15 @@ from datetime import datetime, timedelta, timezone
 from typing import Callable
 from hashlib import sha256
 
+from requests import RequestException
+
 from .config import Config, MIN_SOURCE_INTERVAL_MINUTES, SourceConfig, source_seen_limit
 from .models import Item, NotificationEntry
 from . import revisions
 from .notifier import Notifier, format_slack_entries
 from .state import StateStore
 from .delivery import pending, prepare, deliver, record_history
-from .sources.common import Source, SourceError, HttpRequestBudget
+from .sources.common import Source, SourceError, HttpRequestBudget, request_failure_kind
 from .sources.regjeringen import RegjeringenSource
 from .sources.stortinget import StortingetSource
 from .sources.konkurransetilsynet import KonkurransetilsynetSource
@@ -136,6 +138,10 @@ def build_source(config: SourceConfig) -> Source:
 
 
 def _safe_error(exc: Exception) -> str:
+    # Streamed response reads can fail after the shared request wrapper
+    # returns. Keep the same bounded classification, not raw network detail.
+    if isinstance(exc, RequestException):
+        return f"RequestException: {request_failure_kind(exc)}"
     message = " ".join(str(exc).split())[:160]
     return type(exc).__name__ if not message else f"{type(exc).__name__}: {message}"
 

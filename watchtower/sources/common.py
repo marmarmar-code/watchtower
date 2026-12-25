@@ -24,6 +24,23 @@ class SourceError(RuntimeError):
         self.retry_not_before = retry_not_before
 
 
+def request_failure_kind(exc: requests.RequestException) -> str:
+    """Classify a transport failure without persisting exception text or URLs."""
+    kinds = (
+        (requests.exceptions.ConnectTimeout, "connect timeout"),
+        (requests.exceptions.ReadTimeout, "read timeout"),
+        (requests.exceptions.Timeout, "timeout"),
+        (requests.exceptions.SSLError, "TLS failure"),
+        (requests.exceptions.ProxyError, "proxy failure"),
+        (requests.exceptions.ConnectionError, "connection failure"),
+        (requests.exceptions.ChunkedEncodingError, "incomplete response"),
+        (requests.exceptions.ContentDecodingError, "response decoding failure"),
+        (requests.exceptions.TooManyRedirects, "redirect limit"),
+        (requests.exceptions.InvalidURL, "invalid request URL"),
+    )
+    return next((kind for cls, kind in kinds if isinstance(exc, cls)), "request failure")
+
+
 def _is_retryable_status(status_code: int) -> bool:
     return status_code in _TRANSIENT_STATUS_CODES or 500 <= status_code < 600
 
@@ -128,7 +145,7 @@ class Source(ABC):
                 response = request(url, timeout=self.timeout, **kwargs)
             except requests.RequestException as exc:
                 if attempt >= self.retry_attempts:
-                    raise SourceError(f"request failed for {self.config.id}") from exc
+                    raise SourceError(f"request failed for {self.config.id} ({request_failure_kind(exc)})") from exc
                 self.sleep(_retry_delay(attempt))
                 continue
 
