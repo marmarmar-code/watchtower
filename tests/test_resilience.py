@@ -10,7 +10,7 @@ import requests
 
 from watchtower.config import FilterRule, SourceConfig
 from watchtower.diagnostics import failure_detail
-from watchtower.engine import evaluate
+from watchtower.engine import evaluate, _safe_error
 from watchtower.models import Item
 from watchtower.sources.common import Source, SourceError, HttpRequestBudget
 from watchtower.sources.stortinget import _stable_text
@@ -54,6 +54,30 @@ class ResilienceTests(unittest.TestCase):
         self.assertEqual(200, result.status_code)
         self.assertEqual(2, source.session.get.call_count)
         self.assertEqual([1.0], delays)
+
+    def test_transport_errors_use_bounded_diagnostic_without_sensitive_details(self):
+        for cls, label in (
+            (requests.exceptions.ConnectTimeout, "connect timeout"),
+            (requests.exceptions.ReadTimeout, "read timeout"),
+            (requests.exceptions.SSLError, "TLS failure"),
+            (requests.exceptions.ProxyError, "proxy failure"),
+            (requests.exceptions.ConnectionError, "connection failure"),
+            (requests.exceptions.ChunkedEncodingError, "incomplete response"),
+            (requests.exceptions.ContentDecodingError, "response decoding failure"),
+            (requests.exceptions.TooManyRedirects, "redirect limit"),
+            (requests.exceptions.RequestException, "request failure"),
+        ):
+            with self.subTest(error=cls.__name__):
+                exc = cls("https://example.test/source?credential=synthetic-secret")
+                delays = []
+                source = StubSource(self.source_config(), retry_attempts=2, sleep=delays.append)
+                source.session.get = Mock(side_effect=exc)
+                with self.assertRaises(SourceError) as cm:
+                    source.get("https://example.test/source")
+                self.assertEqual(f"request failed for example-source ({label})", str(cm.exception))
+                self.assertEqual(f"RequestException: {label}", _safe_error(exc))
+                self.assertEqual(2, source.session.get.call_count)
+                self.assertEqual([1.0], delays)
 
     def test_rate_limit_ends_request_and_preserves_deadline(self):
         for method, header in [
