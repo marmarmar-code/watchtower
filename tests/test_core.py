@@ -416,6 +416,43 @@ class CoreTests(unittest.TestCase):
             self.assertEqual(2, gap["incidents"])
 
 
+    def test_recovery_gap_threshold_tracks_source_cadence_and_silent_interruptions(self):
+        now = datetime(2026, 10, 6, 10, tzinfo=timezone.utc)
+        # (poll interval, time since last success, previous error, expected hours)
+        cases = [(5, 59, True, None), (5, 60, True, 1),
+                 (60, 119, True, None), (60, 120, True, 2),
+                 (360, 719, True, None), (360, 720, True, 12),
+                 (1440, 1440, True, 24), (1440, 1440, False, None),
+                 (60, 120, False, 2), (1440, 2880, False, 48)]
+        for interval, elapsed, prior_error, expected in cases:
+            with self.subTest(interval=interval, elapsed=elapsed, error=prior_error):
+                source = self.source(options={"interval_minutes": interval})
+                healthy = Mock()
+                healthy.fetch_with_state.return_value = []
+                healthy.augment_state.side_effect = lambda value: value
+                healthy.coverage_warnings = []
+                previous = now - timedelta(minutes=elapsed)
+                with tempfile.TemporaryDirectory() as tmp:
+                    state = StateStore(tmp)
+                    state.save("x", {"initialized": True, "seen": {}, "order": [],
+                                     "last_checked_at": previous.isoformat()})
+                    if prior_error:
+                        state.save("_status", {"errors": {"x": "SourceError: synthetic"},
+                                              "error_streaks": {"x": 1}})
+                    result = run(Config((source,)), state, None, run_at=now,
+                                 source_factory=lambda _: healthy)
+                    status = state.load("_status")
+                    self.assertEqual({} if expected is None else {"x": expected},
+                                     status["recovery_gaps"])
+                    self.assertEqual(0, result.alerts)
+                    if expected is not None:
+                        self.assertEqual({"first_unverified_at": previous.isoformat(),
+                                          "last_recovered_at": now.isoformat(),
+                                          "incidents": 1},
+                                         state.load("x")["historical_gap"])
+                    else:
+                        self.assertNotIn("historical_gap", state.load("x"))
+
     def test_source_failure_does_not_discard_other_successful_source_state(self):
         healthy = Mock()
         healthy.fetch_with_state.return_value = []

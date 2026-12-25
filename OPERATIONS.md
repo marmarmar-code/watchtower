@@ -74,8 +74,11 @@ kamufleres som kjente kildefeil.
 Nye eller bortfalte dekningsbegrensninger rapporteres som statusendringer,
 ikke som gjentatte fullstendige feilvarsler. Et Doffin-søk med
 `result_window_full` er fortsatt begrenset selv om kjøringen er teknisk frisk.
-Når en kilde blir frisk etter minst 24 timer uten vellykket kontroll, varsler
-Watchtower **mulig udekket historikk**. Det betyr ikke at dokumenter faktisk
+Når en kilde blir frisk etter minst to normale kontrollintervaller uten
+vellykket kontroll (minst én time), registrerer Watchtower **mulig udekket
+historikk**. Ved en registrert kildefeil er terskelen høyst 24 timer. Også
+et langt opphold uten registrert kildefeil kan registreres, for eksempel
+etter at scheduler har stått stille. Det betyr ikke at dokumenter faktisk
 er tapt, og det betyr heller ikke at en vellykket ny kontroll fyller
 historiske hull. Eventuell innhenting må vurderes etter den aktuelle
 kildens historikk-/API-kontrakt, ikke ved å sende gamle elementer som nye.
@@ -83,7 +86,7 @@ kildens historikk-/API-kontrakt, ikke ved å sende gamle elementer som nye.
 Privat `state/_status.json` lagrer `retry_after`, `error_since`
 og én kjørings `recovery_gaps` (antall timer). Fra og med denne endringen
 beholdes også `historical_gap_windows`: første uverifiserte tidspunkt, siste
-gjenoppretting og antall registrerte lange avbrudd per kilde. Dette vises i
+gjenoppretting og antall registrerte avbrudd per kilde. Dette vises i
 privat `status`, uavhengig av den aktuelle HTTP-helsen. Intervallet er en
 omsluttende periode, ikke et sammenhengende avbrudd. Nye vellykkede kjøringer
 fjerner ikke denne historikken. En kildevis gjennomgang av opprinnelig
