@@ -60,6 +60,23 @@ class CompanyDiscoveryTests(unittest.TestCase):
         query = parse_qs(urlparse(source.get.call_args.args[0]).query)
         self.assertEqual(["58"], query["naeringskode"]); self.assertEqual(["100"], query["size"])
 
+    def test_foreign_address_without_norwegian_municipality_preserves_window(self):
+        foreign = entity("938298475")
+        foreign["forretningsadresse"] = {"landkode": "SE", "poststed": "Stockholm"}
+        records = self.source(payload([entity(), foreign])).read_records()
+        self.assertEqual(2, len(records))
+        self.assertEqual("OSLO", records[0]["fields"]["municipality"])
+        self.assertEqual("", records[1]["fields"]["municipality"])
+
+    def test_missing_domestic_or_invalid_municipality_still_fails(self):
+        for address in ({"landkode": "NO"}, {}, {"landkode": "SE", "kommune": 123},
+                        {"landkode": True}, {"landkode": "SWE"}, []):
+            with self.subTest(address=address):
+                row = entity()
+                row["forretningsadresse"] = address
+                with self.assertRaises(SourceError):
+                    self.source(payload([row])).read_records()
+
     def test_first_baseline_and_repeat_are_quiet_but_name_change_alerts(self):
         current = payload([entity()]); source = self.source(current); state, alerts = poll(source)
         self.assertEqual([], alerts)

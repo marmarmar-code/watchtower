@@ -158,9 +158,16 @@ def _record(entity, query_prefix, selected_prefixes, first: date, last: date):
     address = entity.get("forretningsadresse")
     municipality = ""
     if address is not None:
-        if not isinstance(address, dict) or not isinstance(address.get("kommune"), str):
+        if not isinstance(address, dict):
             raise SourceError("BRREG company discovery address is invalid")
-        municipality = address["kommune"].strip()
+        raw_municipality = address.get("kommune")
+        country = address.get("landkode")
+        if isinstance(raw_municipality, str):
+            municipality = raw_municipality.strip()
+        elif not (raw_municipality is None and isinstance(country, str)
+                  and re.fullmatch(r"[A-Z]{2}", country) and country != "NO"):
+            raise SourceError("BRREG company discovery address is invalid")
+        # A documented foreign address can lack a Norwegian municipality.
     link = entity.get("_links")
     self_value = link.get("self") if isinstance(link, dict) else None
     self_link = self_value.get("href") if isinstance(self_value, dict) else None
