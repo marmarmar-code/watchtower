@@ -31,6 +31,17 @@ class TedTests(unittest.TestCase):
         self.assertIn("100 → 200", " ".join(alerts[0].item.alert_details))
         self.assertTrue(s.post.call_args.kwargs["stream"])
         self.assertFalse(s.post.call_args.kwargs["allow_redirects"])
+    def test_legacy_undisclosed_integer_is_not_a_negative_contract_value(self):
+        masked = notice("124-2026")
+        masked["total-value"] = -1
+        s = self.source()
+        s.post = Mock(return_value=response(payload([notice(), masked])))
+        self.assertEqual(2, len(s.read_records()))
+        self.assertIsNone(_record(masked, ("can-standard",))["fields"]["value"])
+        for invalid in (-2, -1.0, True):
+            with self.subTest(invalid=invalid), self.assertRaises(SourceError):
+                _record({**masked, "total-value": invalid}, ("can-standard",))
+
     def test_partial_timeout_duplicate_and_invalid_data_fail(self):
         for value in (payload([notice()],timedOut=True),payload([notice()],totalNoticeCount=2),
                       payload([notice(),notice()]),payload([notice()],totalNoticeCount=True)):
