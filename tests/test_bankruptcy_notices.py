@@ -35,6 +35,15 @@ def index(rows=None,start='13.09.2026',end='15.09.2026',count=None):
     return page(body+'</table>')
 
 
+def explicit_empty(start='13.09.2026',end='15.09.2026',count=None):
+    body='<main id="maincontent"><div id="pagecontent"><table>'
+    body+=f'<tr><td>Dato</td><td>{start} til {end}</td></tr>'
+    body+='<tr><td>Sted</td><td>Hele landet</td></tr><tr><td>Kunngjøringstype</td><td>Konkurs/tvangsavvikling</td></tr>'
+    if count is not None:body+=f'<tr><td>Antall treff</td><td>{count}</td></tr>'
+    body+='</table><table><tr><td colspan="2"><img alt="" src="/bilder/transp.gif"></td></tr></table>'
+    return page(body+'<p>Ingen kunngjøringer funnet.</p></div></main>')
+
+
 def detail(org=ORG,published='15.09.2026',opening='14.09.2026',claim='15.10.2026',frist='12.09.2026',basis='Oppbud',meeting='20.10.2026',time='10:00',trustee='Adv. Example Trustee'):
     rows=[('Navn/foretaksnavn :','Example AS'),('Adresse:','Ignored private address'),('Organisasjonsnummer:',org),
           ('Konkurs åpnet:',opening),('Saksnr:','26-1KON-TOSL')]
@@ -96,6 +105,28 @@ class BankruptcyTests(unittest.TestCase):
         install(src);self.assertEqual([],poll(src,empty)[1])
         initial=source();install(initial,idx=index([]),details=[]);state,alerts=poll(initial)
         self.assertEqual([],alerts);self.assertEqual({},state['source_state']['records']['rows'])
+
+    def test_explicit_empty_result_is_quiet_and_preserves_seen(self):
+        src=source();install(src);old,_=poll(src)
+        install(src,idx=explicit_empty(),details=[]);empty,alerts=poll(src,old)
+        self.assertEqual([],alerts);self.assertEqual(old['seen'],empty['seen'])
+        install(src);self.assertEqual([],poll(src,empty)[1])
+        initial=source();install(initial,idx=explicit_empty(),details=[])
+        state,alerts=poll(initial);self.assertEqual([],alerts)
+        self.assertEqual({},state['source_state']['records']['rows'])
+
+    def test_explicit_empty_result_requires_unambiguous_contract(self):
+        good=explicit_empty()
+        marker='<p>Ingen kunngjøringer funnet.</p>'.encode('latin1')
+        bads=[good.replace(marker,b''),good.replace(marker,marker+marker),
+              good.replace(b'id="pagecontent"',b'id="other"'),
+              good.replace(b'<img alt=""',b'error<img alt=""'),
+              explicit_empty(count=1),explicit_empty(start='12.09.2026'),
+              good.replace(b'</div></main>',index()[index().find(b'<table>'):index().find(b'</body>')]+b'</div></main>'),
+              good.replace(b'</div></main>',index([])[index([]).find(b'<tr><td></td>'):index([]).find(b'</table>')]+b'</div></main>')]
+        for bad in bads:
+            src=source();install(src,idx=bad,details=[])
+            with self.subTest(bad=bad[-200:]),self.assertRaises(SourceError):src.read_records()
 
     def test_window_regression_preserves_state(self):
         src=source();install(src);old,_=poll(src);saved=deepcopy(old)
