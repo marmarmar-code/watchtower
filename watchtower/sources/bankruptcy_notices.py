@@ -101,6 +101,18 @@ class BankruptcyNoticesSource(SnapshotSource):
                 counts.append(int(text(cells[1])))
         if echoes!={'Dato':fmt(start)+' til '+fmt(end),'Sted':'Hele landet','Kunngjøringstype':'Konkurs/tvangsavvikling'}:
             raise SourceError('Announcement date or type filter was not applied')
+        # The provider also serves an explicit no-results paragraph after an
+        # empty results table, without a count or synthetic detail link.
+        empty_messages=[p for p in soup.select('main#maincontent #pagecontent > p')
+                        if text(p)=='Ingen kunngjøringer funnet.']
+        explicit_empty=False
+        if len(empty_messages)==1:
+            table=empty_messages[0].find_previous_sibling()
+            explicit_empty=(table is not None and table.name=='table'
+                            and not text(table) and not table.find('a')
+                            and len(table.find_all('tr'))==1)
+        if empty_messages and (len(empty_messages)!=1 or not explicit_empty):
+            raise SourceError('Announcement empty-result marker is ambiguous')
         records=[];seen=set();blank=0
         for anchor in soup.find_all('a',href=True):
             if 'hent_en.jsp' not in anchor['href']:continue
@@ -123,10 +135,10 @@ class BankruptcyNoticesSource(SnapshotSource):
             url=ORIGIN+PATH+'hent_en.jsp?'+urlencode({'kid':kid,'sokeverdi':org,'spraak':'nb'})
             records.append({'kid':kid,'orgnr':org,'date':date.isoformat(),'kind':kind,'index_name':name,'url':url})
         if records:
-            if blank or counts!=[len(records)] or len(records)>self.max_results or len(records)>=5000:
+            if blank or explicit_empty or counts!=[len(records)] or len(records)>self.max_results or len(records)>=5000:
                 raise SourceError('Announcement count, completeness or result bound is inconsistent')
-        elif blank!=1 or counts not in ([],[0]):
-            raise SourceError('Empty announcement result lacks the observed empty-row contract')
+        elif counts not in ([],[0]) or (blank,explicit_empty) not in ((1,False),(0,True)):
+            raise SourceError('Empty announcement result lacks an observed empty-result contract')
         return sorted(records,key=lambda x:x['kid'])
 
     def _detail(self,index):
