@@ -4,6 +4,7 @@ import unittest
 import xml.etree.ElementTree as ET
 
 from watchtower.config import FilterRule, SourceConfig
+from watchtower.sources.common import SourceError
 from watchtower.sources.hoyesterett import HoyesterettSource
 from watchtower.sources.konkurransetilsynet import KonkurransetilsynetSource
 from watchtower.sources.regjeringen import RegjeringenSource
@@ -46,6 +47,33 @@ class SourceContractTests(unittest.TestCase):
         self.assertEqual("Example release", items[0].title)
         self.assertEqual("https://example.test/release", items[0].url)
         self.assertIn("Example category", items[0].searchable_text())
+
+    def test_government_feed_rejects_incomplete_or_wrong_documents(self):
+        valid_item = "<item><title>Example</title><guid>example</guid></item>"
+        examples = (
+            "<html><body>Service unavailable</body></html>",
+            "<rss/>",
+            "<rss><channel/></rss>",
+            "<rss><channel>" + valid_item + "</channel><item><guid>outside</guid></item></rss>",
+            "<rss><channel>" + valid_item + "<item><title>Missing identity</title></item></channel></rss>",
+            "<rss><channel>" + valid_item + "<item><guid>missing-title</guid></item></channel></rss>",
+        )
+        for xml in examples:
+            with self.subTest(xml=xml):
+                source = RegjeringenSource(self.config(kind="regjeringen"))
+                source.get = lambda *_args, **_kwargs: Response(text=xml)
+                with self.assertRaises(SourceError):
+                    source.fetch()
+
+    def test_government_explicit_empty_feed_requires_valid_structure(self):
+        from dataclasses import replace
+        cfg = replace(self.config(kind="regjeringen"), options={"allow_empty": True})
+        source = RegjeringenSource(cfg)
+        source.get = lambda *_args, **_kwargs: Response(text="<rss><channel/></rss>")
+        self.assertEqual([], source.fetch())
+        source.get = lambda *_args, **_kwargs: Response(text="<rss/>")
+        with self.assertRaises(SourceError):
+            source.fetch()
 
     def test_stortinget_question_is_normalized(self):
         root = ET.fromstring(

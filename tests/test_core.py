@@ -74,6 +74,29 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(1, len(alerts))
         self.assertEqual("new", alerts[0].change)
 
+    def test_seen_limit_below_current_feed_is_reported(self):
+        source = self.source(options={"max_seen_per_source": 1})
+        fetched = Mock()
+        fetched.fetch_with_state.return_value = [
+            self.item(),
+            Item("x", "2", "Alpha-rule 2", "https://example.test/2"),
+        ]
+        fetched.coverage_warnings = []
+        fetched.augment_state.side_effect = lambda value: value
+        with tempfile.TemporaryDirectory() as tmp:
+            state = StateStore(tmp)
+            result = run(Config((source,)), state, None, source_factory=lambda _: fetched)
+            self.assertFalse(result.errors)
+            self.assertEqual({"x": ["seen_history_limit"]}, result.warnings)
+            self.assertEqual(["seen_history_limit"], state.load("x")["coverage_warnings"])
+            self.assertEqual(1, len(state.load("x")["seen"]))
+            self.assertEqual(0, result.alerts)
+            fetched.fetch_with_state.return_value = [fetched.fetch_with_state.return_value[-1]]
+            result = run(Config((source,)), state, None, source_factory=lambda _: fetched)
+            self.assertEqual({}, result.warnings)
+            self.assertEqual([], state.load("x")["coverage_warnings"])
+            self.assertEqual(0, result.alerts)
+
     def test_unchanged_source_preserves_existing_state_timestamp(self):
         old, _, _ = evaluate(self.source(), [self.item()], None, max_seen=100)
         next_state, alerts, baseline = evaluate(self.source(), [self.item()], old, max_seen=100)

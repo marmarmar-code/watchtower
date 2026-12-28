@@ -470,6 +470,9 @@ def run(
                 source.request_budget = request_budget
             items = source.fetch_with_state(old_state)
             source_warnings = list(getattr(source, "coverage_warnings", []))
+            seen_limit = source_seen_limit(source_config, config.max_seen_per_source)
+            if seen_limit > 0 and len({item.key for item in items}) > seen_limit:
+                source_warnings.append("seen_history_limit")
             checked += 1
             next_state, source_alerts, was_baseline = evaluate(
                 source_config,
@@ -652,8 +655,15 @@ def evaluate(
         order.extend(move_to_end)
 
     if max_seen > 0 and len(order) > max_seen:
-        drop = order[:-max_seen]
-        order = order[-max_seen:]
+        # Prefer evicting records outside the current result. An unchanged
+        # record may remain visible for a long time; forgetting it while
+        # retaining absent records makes the next poll report it as new.
+        excess = len(order) - max_seen
+        drop = [key for key in order if key not in latest][:excess]
+        if len(drop) < excess:
+            drop.extend([key for key in order if key in latest][:excess - len(drop)])
+        dropped = set(drop)
+        order = [key for key in order if key not in dropped]
         for key in drop:
             seen.pop(key, None)
             snapshots.pop(key, None)
