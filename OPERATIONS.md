@@ -96,6 +96,15 @@ kildeopplysninger. Forløp og eventuelle
 manglende nyheter må vurderes redaksjonelt; aldri nullstill state for å
 få grønn status.
 
+Ved avgrensning av `seen` beholdes fortsatt synlige identiteter før eldre
+identiteter som ikke lenger er i uttrekket. Hvis selve uttrekket inneholder
+flere unike identiteter enn den angitte historikkgrensen, registreres
+`seen_history_limit`: historikken er da for liten til å garantere at
+uendrede elementer ikke dukker opp som nye. Gjennomgå grensen og kildens
+uttrekkskontrakt; ingen automatisk økning av grensen eller nullstilling.
+En validert RSS-kilde skal ikke regnes som frisk ved feil dokumentformat,
+ufullstendige elementer eller uforklarlig tomt uttrekk.
+
 ## Forskningsrådets resultatoversikt
 
 Ved automatisk oppdagelse av utlysninger kontrolleres hele den offisielle

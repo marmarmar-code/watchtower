@@ -138,6 +138,25 @@ class RevisionTests(unittest.TestCase):
         _, alerts, _ = evaluate(self.source, [changed], old, max_seen=100)
         self.assertEqual(changed.alert_details, alerts[0].item.alert_details)
 
+    def test_seen_limit_preserves_items_still_in_current_feed(self):
+        first = self.item
+        second = replace(first, key="2", url="https://example.org/2")
+        third = replace(first, key="3", url="https://example.org/3")
+        fourth = replace(first, key="4", url="https://example.org/4")
+        old, _, _ = evaluate(self.source, [first, second, third], None, max_seen=3)
+        current, alerts, _ = evaluate(self.source, [first, fourth], old, max_seen=3)
+        self.assertEqual(["4"], [alert.item.key for alert in alerts])
+        self.assertEqual(["1", "3", "4"], current["order"])
+        self.assertEqual(set(current["order"]), set(current["seen"]))
+        self.assertEqual(set(current["seen"]), set(current["item_revisions_v1"]))
+        repeated, alerts, _ = evaluate(self.source, [fourth, first], current, max_seen=3)
+        self.assertEqual([], alerts)
+        self.assertEqual(current, repeated)
+        changed = replace(first, text="Revenue was 120 million EUR.")
+        updated, alerts, _ = evaluate(self.source, [changed, fourth], repeated, max_seen=3)
+        self.assertEqual([("1", "updated")], [(a.item.key, a.change) for a in alerts])
+        self.assertEqual(["3", "4", "1"], updated["order"])
+
     def test_snapshot_retention_follows_seen_retention(self):
         old, _, _ = evaluate(self.source, [self.item], None, max_seen=1)
         new = replace(self.item, key='2')
