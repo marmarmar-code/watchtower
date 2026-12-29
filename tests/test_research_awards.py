@@ -199,6 +199,74 @@ class ResearchAwardsTests(unittest.TestCase):
         self.assertFalse(alerts)
         self.assertEqual(3, len(state['source_state']['research_discovery']['checked_at']))
 
+    def test_row_budget_defers_complete_pages_without_stalling_rotation(self):
+        from tests.test_change_sources import poll
+        def card(name):
+            return ('Se Resultat', f'/utlysninger/2026/{name}/', 'status--result-is-published')
+        def page(first, count, prefix='Project'):
+            raw = html(values=[str(first), 'Org', f'{prefix} {first}', '', '100', 'date'])
+            payload = raw.decode()
+            start = payload.index('props: ') + len('props: ')
+            props, end = json.JSONDecoder().raw_decode(payload[start:])
+            table = props['sections'][0]['content']['tables'][0]['table']
+            template = table['rows'][0]
+            from copy import deepcopy
+            table['rows'] = []
+            for project in range(first, first+count):
+                row = deepcopy(template)
+                row[0]['value'] = str(project)
+                row[2]['value'] = f'{prefix} {project}'
+                table['rows'].append(row)
+            return (payload[:start] + json.dumps(props) + payload[start+end:]).encode()
+        def make(cards, pages):
+            return discovery(listing(cards), pages, max_discovery_calls=3,
+                             max_records=5, max_retained_records=20)
+        a, b, c, d, e = map(card, 'abcde')
+        url = 'https://www.forskningsradet.no/utlysninger/2026/'
+        first = make([a,b,c], [page(1,3),page(4,3)])
+        state, alerts = poll(first)
+        self.assertFalse(alerts)
+        progress = state['source_state']['research_discovery']
+        self.assertEqual([url+'b/',url+'c/',url+'a/'], progress['queue'])
+        self.assertEqual([url+'b/',url+'c/'], progress['baseline_pending'])
+        self.assertEqual(3, len(state['source_state']['records']['rows']))
+        self.assertIn('research_discovery_row_budget', first.coverage_warnings)
+        # The deferred page is first even with a newly discovered call.
+        second = make([d,a,b,c], [page(4,3),page(7,2)])
+        state, alerts = poll(second,state)
+        self.assertFalse(alerts)
+        progress = state['source_state']['research_discovery']
+        self.assertEqual([url+'a/',url+'d/',url+'b/',url+'c/'], progress['queue'])
+        self.assertEqual([], progress['baseline_pending'])
+        self.assertEqual(8, len(state['source_state']['records']['rows']))
+        self.assertEqual(3, second.get.call_count)  # no extra fetch after exact cap
+        # New pages are not initial baselines; prioritization cannot steal
+        # the next older work's row capacity after a deferred batch.
+        third = make([e,d,a,b,c], [page(1,3),page(9,2)])
+        state, alerts = poll(third,state)
+        self.assertEqual(['Project 9','Project 10'], [a.item.title for a in alerts])
+        self.assertEqual(10, len(state['source_state']['records']['rows']))
+        self.assertEqual(3, third.get.call_count)
+        self.assertIn('research_discovery_row_budget', third.coverage_warnings)
+        before = state['source_state']['records']['rows']
+        # A known page has grown while queued behind another large page.
+        # Do not replace its accepted snapshot with a partial observation.
+        fourth = make([e,d,a,b,c], [page(4,3),page(7,3)])
+        state, alerts = poll(fourth,state)
+        self.assertFalse(alerts)
+        self.assertEqual(before,state['source_state']['records']['rows'])
+        self.assertEqual(url+'c/',state['source_state']['research_discovery']['queue'][0])
+        fifth = make([e,d,a,b,c], [page(7,3),page(11,2)])
+        state, alerts = poll(fifth,state)
+        self.assertEqual(['Project 9','Project 11','Project 12'],
+                         [a.item.title for a in alerts])
+        self.assertEqual(13,len(state['source_state']['records']['rows']))
+        # A single page that cannot fit the configured cap is a genuine error,
+        # not a forever-deferred or silently truncated result.
+        oversize = make([a], [page(1,6)])
+        with self.assertRaisesRegex(SourceError,'results exceed max_records'):
+            poll(oversize)
+
     def test_batch_retained_snapshot_bound_and_coverage_transition(self):
         from copy import deepcopy
         from tests.test_change_sources import poll
