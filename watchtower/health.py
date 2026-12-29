@@ -27,6 +27,7 @@ class SourceHealth:
     coverage_warnings: tuple[str, ...] = ()
     last_item_count: int | None = None
     historical_gap: dict | None = None
+    poll_failure_history: tuple[dict, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -111,6 +112,7 @@ def inspect_health(
                 coverage_warnings=tuple(source_state.get("coverage_warnings", [])),
                 last_item_count=source_state.get("last_item_count"),
                 historical_gap=source_state.get("historical_gap") or historical_gaps.get(source.id),
+                poll_failure_history=tuple(source_state.get("poll_failure_history", [])),
             )
         )
     journal = pending(state)
@@ -154,4 +156,12 @@ def render_health(report: HealthReport, *, redacted: bool = False) -> str:
             lines.append(f"{entry.source_id}\t{gap.get('first_unverified_at', '-')} → "
                          f"{gap.get('last_recovered_at', '-')}\t"
                          f"{gap.get('incidents', '-')} registrerte avbrudd")
+    recovered = [entry for entry in report.entries if entry.poll_failure_history]
+    if recovered:
+        lines.append("NYLIG GJENOPPRETTEDE KILDEFEIL (IKKE BEVIS PÅ TAP)")
+        for entry in recovered:
+            for episode in entry.poll_failure_history:
+                lines.append(f"{entry.source_id}\t{episode.get('started_at', '-')} → "
+                             f"{episode.get('recovered_at', '-')}\t"
+                             f"{episode.get('failed_polls', '-')} mislykkede kontroller")
     return "\n".join(lines)

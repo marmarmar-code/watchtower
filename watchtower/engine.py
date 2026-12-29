@@ -518,6 +518,22 @@ def run(
                                     }
                     except ValueError:
                         pass
+            # A short observed failure may recover before the historical-gap
+            # threshold. Preserve bounded timing/count evidence separately:
+            # success is not evidence that the interruption never happened.
+            failure_history = list((old_state or {}).get("poll_failure_history", []))
+            failure_start = error_since.get(source_config.id)
+            if source_config.id in errors and failure_start:
+                # Source state is saved before aggregate status. If finalization
+                # is retried, the same start already identifies the incident.
+                if not failure_history or failure_history[-1]["started_at"] != failure_start:
+                    failure_history.append({
+                        "started_at": failure_start,
+                        "recovered_at": checked_at,
+                        "failed_polls": error_streaks.get(source_config.id, 1),
+                    })
+            if failure_history:
+                next_state["poll_failure_history"] = failure_history[-8:]
             if source_config.id in historical_gaps:
                 next_state["historical_gap"] = historical_gaps[source_config.id]
             errors.pop(source_config.id, None)

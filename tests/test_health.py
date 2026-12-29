@@ -91,6 +91,21 @@ class HealthTests(unittest.TestCase):
             self.assertIn("2 registrerte avbrudd", output)
             self.assertNotIn("2026-08-01", render_health(report, redacted=True))
 
+    def test_recovered_poll_failures_are_private_and_do_not_change_health(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = StateStore(directory)
+            state.save("healthy", {"last_checked_at": AT.isoformat(),
+                                   "poll_failure_history": [{
+                                       "started_at": "2026-08-27T09:45:00+00:00",
+                                       "recovered_at": AT.isoformat(),
+                                       "failed_polls": 2,
+                                   }]})
+            report = inspect_health(config(), state, at=AT)
+            self.assertEqual("healthy", report.entries[0].status)
+            self.assertIn("2 mislykkede kontroller", render_health(report))
+            self.assertNotIn("09:45", render_health(report, redacted=True))
+            self.assertNotIn("NYLIG GJENOPPRETTEDE", render_health(report, redacted=True))
+
     def test_zero_enabled_sources_is_not_healthy(self):
         report = inspect_health(Config(()), StateStore("unused"), at=AT)
         self.assertFalse(report.okay)
