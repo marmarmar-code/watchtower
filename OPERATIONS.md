@@ -126,6 +126,15 @@ Alle beholdte poster er fortsatt begrenset av `max_records`. Innvilgelser
 som oppdateres eller forsvinner mellom to besøk kan ikke garanteres fanget
 opp. Kildens konfigurerte år må fortsatt vedlikeholdes bevisst.
 
+## Korte, gjentatte kildefeil
+
+Privat kildestatus beholder de siste åtte observerte og gjenopprettede
+feilepisodene med første feil, vellykket kontroll og antall mislykkede
+kontroller. Historikken vises i ordinær privat helserapport, også når
+avbruddet var for kort til å registrere et historisk dekningshull. Den
+beviser ikke tapte hendelser eller en bestemt årsak. Redigert offentlig
+status, varslingsvilkår og kontrollintervaller er uendret.
+
 ## RSS-feil
 
 Nye startpakker bruker én kilde per feed. I eksisterende konfigurasjoner med flere

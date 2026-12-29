@@ -439,6 +439,49 @@ class CoreTests(unittest.TestCase):
             self.assertEqual(2, gap["incidents"])
 
 
+    def test_short_poll_failures_remain_visible_after_recovery(self):
+        source = self.source(options={"interval_minutes": 60})
+        healthy = Mock()
+        healthy.fetch_with_state.return_value = []
+        healthy.augment_state.side_effect = lambda value: value
+        healthy.coverage_warnings = []
+        failing = Mock()
+        failing.fetch_with_state.side_effect = SourceError("synthetic")
+        start = datetime(2026, 10, 6, 10, 0, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as directory:
+            state = StateStore(directory)
+            config = Config((source,))
+            def poll(offset, adapter):
+                return run(config, state, None, run_at=start + timedelta(minutes=offset),
+                           respect_intervals=True, source_factory=lambda _: adapter)
+            poll(0, healthy)
+            poll(60, failing)
+            poll(65, failing)
+            pending_status = state.load("_status")
+            result = poll(80, healthy)
+            self.assertEqual(0, result.alerts)
+            self.assertEqual({}, state.load("_status")["errors"])
+            self.assertEqual({}, state.load("_status")["recovery_gaps"])
+            expected = [{"started_at": (start + timedelta(minutes=60)).isoformat(),
+                         "recovered_at": (start + timedelta(minutes=80)).isoformat(),
+                         "failed_polls": 2}]
+            self.assertEqual(expected, state.load("x")["poll_failure_history"])
+            # Simulate state committed before aggregate status during recovery.
+            # The incident must not be duplicated by the next successful poll.
+            state.save("_status", pending_status)
+            poll(85, healthy)
+            self.assertEqual(expected, state.load("x")["poll_failure_history"])
+            for i in range(10):
+                failure = 150 + i * 70
+                poll(failure, failing)
+                poll(failure + 5, healthy)
+            history = state.load("x")["poll_failure_history"]
+            self.assertEqual(8, len(history))
+            self.assertEqual(1, history[-1]["failed_polls"])
+            self.assertEqual((start + timedelta(minutes=150 + 9 * 70 + 5)).isoformat(),
+                             history[-1]["recovered_at"])
+            self.assertEqual({}, state.load("_status")["errors"])
+
     def test_recovery_gap_threshold_tracks_source_cadence_and_silent_interruptions(self):
         now = datetime(2026, 10, 6, 10, tzinfo=timezone.utc)
         # (poll interval, time since last success, previous error, expected hours)
