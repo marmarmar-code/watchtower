@@ -122,7 +122,13 @@ senere enn kildens vanlige intervall. En avbrutt batch flytter ikke køen
 eller erstatter gamle data. Ubesøkte sider beholder sine sist aksepterte
 rader; de rapporteres ikke som nye observasjoner. Varsling for den første
 grunnlinjen undertrykkes per side; senere nye utlysninger vurderes normalt.
-Alle beholdte poster er fortsatt begrenset av `max_records`. Innvilgelser
+Hvis de valgte sidene samlet overskrider `max_records`, behandles bare
+hele resultatsider innenfor radbudsjettet. `research_discovery_row_budget`
+angir at resten ble utsatt. Første utsatte side står fremst i neste kø,
+og tidligere godkjente rader og eventuell utestående grunnlinje beholdes.
+En enkelt side som selv overskrider grensen er fortsatt en feil.
+Beholdt historikk er avgrenset av `max_retained_records` (som normalt er
+lik `max_records`), uavhengig av det ferske radbudsjettet. Innvilgelser
 som oppdateres eller forsvinner mellom to besøk kan ikke garanteres fanget
 opp. Kildens konfigurerte år må fortsatt vedlikeholdes bevisst.
 

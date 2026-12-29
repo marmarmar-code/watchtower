@@ -156,7 +156,8 @@ class ResearchAwardsSource(SnapshotSource):
                     or not isinstance(prior_batch.get("baseline_pending"), list)
                     or not all(isinstance(url, str) for url in prior_batch["baseline_pending"])
                     or not set(prior_batch["baseline_pending"]) <= set(prior_batch["queue"])
-                    or not set(prior_batch["checked_at"]) <= set(prior_batch["queue"])):
+                    or not set(prior_batch["checked_at"]) <= set(prior_batch["queue"])
+                    or type(prior_batch.get("row_budget_deferred", False)) is not bool):
                 raise SourceError("Invalid private research discovery progress")
         self._batch = {"prior": prior_batch, "baseline": not same_scope, "old_rows": old_rows}
         self._next_discovery = None
@@ -239,7 +240,11 @@ class ResearchAwardsSource(SnapshotSource):
         # page when the budget is one). Newly published results get some
         # priority, but continuous additions cannot starve existing pages.
         if queue:
-            priority = min(len(new), self.max_discovery_calls // 2)
+            # A full row budget can prevent the nominal share of calls from
+            # being consumed. Give the deferred queue first use of the next
+            # batch; a stream of new cards must not displace earlier work.
+            priority = 0 if prior.get("row_budget_deferred") else min(
+                len(new), self.max_discovery_calls // 2)
             ordered = new[:priority] + queue + new[priority:]
         else:
             known_pages = {value.get("row", {}).get("url")
@@ -256,7 +261,7 @@ class ResearchAwardsSource(SnapshotSource):
             # snapshot. Surface this limitation without discarding results.
             self.coverage_warnings.append("research_discovery_batched")
         self._batch.update({
-            "all_urls": urls, "listed_urls": listed, "selected": selected, "successful": set(),
+            "all_urls": urls, "listed_urls": listed, "selected": selected, "ordered": ordered, "successful": set(),
             "baseline_pending": baseline_pending,
             "next": {"scope": self.scope,
                      "queue": ordered[self.max_discovery_calls:] + selected,
@@ -264,6 +269,16 @@ class ResearchAwardsSource(SnapshotSource):
                      "baseline_pending": sorted(baseline_pending)},
         })
         return selected
+
+    def _defer_for_rows(self, index):
+        # Rotation advances only over pages whose attempt is complete. A page
+        # deferred before row validation retains its previous state and
+        # pending baseline; do not mark its rows observed or truncate it.
+        ordered = self._batch["ordered"]
+        progress = self._batch["next"]
+        progress["queue"] = ordered[index:] + ordered[:index]
+        progress["row_budget_deferred"] = True
+        self.coverage_warnings.append("research_discovery_row_budget")
 
     def _item(self, row, event, details, suppress):
         initial_page = self._batch and row['url'] in self._batch.get("baseline_pending", ())
@@ -278,7 +293,10 @@ class ResearchAwardsSource(SnapshotSource):
                 urls = self._select_batch(urls)
             elif len(urls) > self.max_discovery_calls:
                 raise SourceError('Forskningsrådet selected result calls exceed max_discovery_calls')
-        for url in urls:
+        for index, url in enumerate(urls):
+            if self._batch is not None and len(records) == self.max_records:
+                self._defer_for_rows(index)
+                break
             try:
                 fifth_heading, result_rows = _result_table(document(self, url))
             except SourceError:
@@ -290,6 +308,12 @@ class ResearchAwardsSource(SnapshotSource):
                 if "research_unlisted_pages_unavailable" not in self.coverage_warnings:
                     self.coverage_warnings.append("research_unlisted_pages_unavailable")
                 continue
+            if self._batch is not None:
+                if len(result_rows) > self.max_records:
+                    raise SourceError('Forskningsrådet results exceed max_records')
+                if len(records) + len(result_rows) > self.max_records:
+                    self._defer_for_rows(index)
+                    break
             fifth_field = FIFTH_COLUMNS[fifth_heading]
             for cells in result_rows:
                 if not isinstance(cells, list) or len(cells) != len(HEADERS) or any(not isinstance(cell, dict) for cell in cells):
