@@ -1,10 +1,11 @@
 """Anonymous TED award/modification notices in a complete bounded date window."""
+from collections import Counter
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import json
 import math
 import re
-from .changes import SnapshotSource, integer, strings
+from .changes import SnapshotSource, canonical, integer, strings
 from .common import SourceError
 
 DEFAULT_URL = "https://api.ted.europa.eu/v3/notices/search"
@@ -40,33 +41,63 @@ class TedNoticesSource(SnapshotSource):
         self.limit = integer(config.options.get("limit", 100), "limit", 1, 100)
         self.max_pages = integer(config.options.get("max_pages", 5), "max_pages", 1, 10)
 
+    def _page(self, query, page):
+        response = self.post(DEFAULT_URL, json={"query": query, "fields": FIELDS,
+            "limit": self.limit, "scope": "ALL", "paginationMode": "PAGE_NUMBER", "page": page},
+            headers={"Accept": "application/json"}, stream=True, allow_redirects=False)
+        payload = _read_json(response, self.max_bytes)
+        if not isinstance(payload, dict) or payload.get("timedOut") is not False:
+            raise SourceError("TED search did not complete")
+        count, batch = payload.get("totalNoticeCount"), payload.get("notices")
+        if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+            raise SourceError("TED returned an invalid total")
+        if count > min(self.max_records, self.limit * self.max_pages):
+            raise SourceError("TED date window exceeds bounds; narrow the selection")
+        if not isinstance(batch, list) or len(batch) > self.limit or any(not isinstance(row, dict) for row in batch):
+            raise SourceError("TED returned an invalid notice list")
+        return count, batch
+
+    def _verify_duplicate_page(self, selection, total, batch):
+        # Some complete results repeat identical documents under one publication
+        # number, and count those copies in the reported total. Confirm the full
+        # multiset under a different sort before accepting unique identities.
+        # Never treat overlapping pages or conflicting copies as complete.
+        if len(batch) != total or self.max_pages < 2:
+            raise SourceError("TED duplicate publications cannot be verified within bounds")
+        count, confirmation = self._page(selection + " SORT BY publication-number DESC", 1)
+        if (count != total or len(confirmation) != total
+                or Counter(map(canonical, confirmation)) != Counter(map(canonical, batch))):
+            raise SourceError("TED duplicate publication confirmation differs")
+        self.coverage_warnings.append("ted_duplicate_publications")
+
     def read_records(self):
+        self.coverage_warnings = []
         since = (datetime.now(timezone.utc).date() - timedelta(days=self.lookback_days)).strftime("%Y%m%d")
-        query = self.query_prefix + f" AND publication-date>={since} SORT BY publication-date DESC"
+        selection = self.query_prefix + f" AND publication-date>={since}"
+        query = selection + " SORT BY publication-date DESC"
         rows, ids, total = [], set(), None
         for page in range(1, self.max_pages + 1):
-            response = self.post(DEFAULT_URL, json={"query": query, "fields": FIELDS,
-                "limit": self.limit, "scope": "ALL", "paginationMode": "PAGE_NUMBER", "page": page},
-                headers={"Accept": "application/json"}, stream=True, allow_redirects=False)
-            payload = _read_json(response, self.max_bytes)
-            if not isinstance(payload, dict) or payload.get("timedOut") is not False:
-                raise SourceError("TED search did not complete")
-            count, batch = payload.get("totalNoticeCount"), payload.get("notices")
-            if isinstance(count, bool) or not isinstance(count, int) or count < 0:
-                raise SourceError("TED returned an invalid total")
+            count, batch = self._page(query, page)
             if total is not None and total != count:
                 raise SourceError("TED total changed while paging; retry on next poll")
             total = count
-            if total > min(self.max_records, self.limit * self.max_pages):
-                raise SourceError("TED date window exceeds bounds; narrow the selection")
-            if not isinstance(batch, list) or any(not isinstance(row, dict) for row in batch):
-                raise SourceError("TED returned an invalid notice list")
+            copies = {}
+            duplicate = False
             for row in batch:
                 record = _record(row, self.notice_types)
-                if record["key"] in ids:
-                    raise SourceError("TED repeated a publication while paging")
-                ids.add(record["key"])
+                key = record["key"]
+                if key in ids:
+                    if (page != 1 or len(batch) != total
+                            or copies.get(key) != row):
+                        raise SourceError("TED repeated a publication while paging")
+                    duplicate = True
+                    continue
+                ids.add(key)
+                copies[key] = row
                 rows.append(record)
+            if duplicate:
+                self._verify_duplicate_page(selection, total, batch)
+                return rows
             if len(rows) == total:
                 return rows
             if not batch or len(rows) > total:
