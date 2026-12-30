@@ -50,6 +50,49 @@ class TedTests(unittest.TestCase):
         for update in ({"total-value":True},{"total-value-cur":["bad"]},{"notice-type":"cn-standard"},
                        {"publication-number":"invalid"},{"notice-title":[] }):
             with self.assertRaises(SourceError):_record({**notice(),**update},("can-standard",))
+    def test_complete_identical_copies_verified_by_independent_sort(self):
+        s = self.source()
+        first, second = notice("123-2026"), notice("124-2026")
+        s.post = Mock(return_value=response(payload([first])))
+        state, alerts = poll(s)
+        self.assertEqual([], alerts)
+        s.post = Mock(side_effect=[
+            response(payload([second, first, second, second])),
+            response(payload([first, second, second, second])),
+        ])
+        updated, alerts = poll(s, state)
+        self.assertEqual(1, len(alerts))
+        self.assertEqual(2, len(updated["seen"]))
+        self.assertEqual(state["source_state"]["records"]["scope"], updated["source_state"]["records"]["scope"])
+        self.assertEqual(["ted_duplicate_publications"], s.coverage_warnings)
+        self.assertEqual(2, s.post.call_count)
+        self.assertTrue(s.post.call_args_list[0].kwargs["json"]["query"].endswith("publication-date DESC"))
+        self.assertTrue(s.post.call_args_list[1].kwargs["json"]["query"].endswith("publication-number DESC"))
+        s.post = Mock(return_value=response(payload([first, second])))
+        _, alerts = poll(s, updated)
+        self.assertEqual([], alerts)
+        self.assertEqual([], s.coverage_warnings)
+
+    def test_duplicate_confirmation_fails_closed(self):
+        first, second = notice("123-2026"), notice("124-2026")
+        cases = (
+            ([payload([first, {**first, "total-value": 200}])], {}),
+            ([payload([first, first], totalNoticeCount=3)], {}),
+            ([payload([first, first]), payload([first, second])], {}),
+            ([payload([first, first]), payload([first, first], timedOut=True)], {}),
+            ([payload([first, first]), payload([first, first], totalNoticeCount=3)], {}),
+            ([payload([first, first])], {"max_pages": 1}),
+            ([payload([first], totalNoticeCount=2), payload([first], totalNoticeCount=2)], {"limit": 1}),
+            ([payload([first, second])], {"limit": 1}),
+        )
+        for responses, options in cases:
+            with self.subTest(responses=responses, options=options):
+                s = self.source(**options)
+                s.post = Mock(side_effect=[response(p) for p in responses])
+                with self.assertRaises(SourceError):
+                    s.fetch()
+                self.assertEqual([], s.coverage_warnings)
+
     def test_multiple_pages_preserve_all_notices(self):
         s=self.source(limit=1,max_pages=2)
         s.post=Mock(side_effect=[response(payload([notice()],totalNoticeCount=2)),
