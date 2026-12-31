@@ -321,6 +321,7 @@ class CoreTests(unittest.TestCase):
             check(0, failing)
             first = state.load("_status")
             self.assertEqual(1, first["error_streaks"]["x"])
+            self.assertEqual(origin.isoformat(), first["error_last_failed_at"]["x"])
             self.assertEqual((origin + timedelta(minutes=5)).isoformat(timespec="seconds"),
                              first["retry_after"]["x"])
             check(1, failing)
@@ -330,6 +331,8 @@ class CoreTests(unittest.TestCase):
             self.assertEqual(2, state.load("_status")["error_streaks"]["x"])
             check(10, failing)
             self.assertEqual(2, failing.fetch_with_state.call_count)
+            self.assertEqual((origin + timedelta(minutes=5)).isoformat(),
+                             state.load("_status")["error_last_failed_at"]["x"])
             check(20, failing)
             self.assertEqual(3, failing.fetch_with_state.call_count)
             self.assertEqual((origin + timedelta(minutes=80)).isoformat(timespec="seconds"),
@@ -340,6 +343,7 @@ class CoreTests(unittest.TestCase):
             self.assertEqual(1, healthy.fetch_with_state.call_count)
             self.assertNotIn("x", state.load("_status")["errors"])
             self.assertEqual({}, state.load("_status")["retry_after"])
+            self.assertEqual({}, state.load("_status")["error_last_failed_at"])
             check(85, healthy)
             self.assertEqual(1, healthy.fetch_with_state.call_count)
             check(90, healthy)
@@ -610,9 +614,10 @@ class CoreTests(unittest.TestCase):
         third = {"errors": {"x": "HTTPError: changed"}, "error_streaks": {"x": 3}}
         healthy = {"errors": {}, "error_streaks": {}}
 
-        self.assertEqual((), reportable_failures(first))
-        self.assertEqual(("x",), reportable_failures(second))
-        self.assertEqual((), reportable_failures(third))
+        self.assertEqual((), reportable_failures({}, first))
+        self.assertEqual(("x",), reportable_failures(first, second))
+        self.assertEqual((), reportable_failures(second, third))
+        self.assertEqual((), reportable_failures(second, second))
         self.assertEqual((), recovered_failures(first, healthy))
         self.assertEqual(("x",), recovered_failures(second, healthy))
         self.assertEqual(("x",), recovered_failures(third, healthy))

@@ -224,7 +224,7 @@ jobs:
           if recovery_gaps:
               lines.append("Mulig udekket historikk etter driftsavbrudd: " +
                            summarize_sources(recovery_gaps))
-              lines.append("Siste vellykkede kontroll var minst 24 timer før gjenoppretting; " +
+              lines.append("Forventede kontroller kan ha uteblitt før gjenoppretting; " +
                            "ny vellykket kontroll bekrefter ikke historisk fullstendighet.")
 
           config = tomllib.loads(Path("runtime/config/watchtower.toml").read_text(encoding="utf-8"))
@@ -297,6 +297,7 @@ jobs:
         env:
           SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
           TEAMS_WEBHOOK_URL: ${{ secrets.TEAMS_WEBHOOK_URL }}
+          SOURCE_DEGRADED: ${{ steps.watchtower_run.outputs.source_degraded }}
           PUBLIC_SOURCE_OUTCOME: ${{ steps.public_source.outcome }}
           PUBLIC_SAFETY_OUTCOME: ${{ steps.public_safety.outcome }}
           OPERATION_OUTCOME: ${{ steps.operation.outcome }}
@@ -338,9 +339,9 @@ jobs:
               ("VALIDATE_OUTCOME", "validering av privat runtime"),
               ("NOTIFICATION_OUTCOME", "test av varsling"),
               ("RECORD_SETUP_OUTCOME", "lagring av oppsettskontroll"),
+              ("COMMIT_OUTCOME", "skriving av privat tilstand"),
               ("RUN_OUTCOME", "kildekontroll"),
               ("HEALTH_OUTCOME", "helsekontroll"),
-              ("COMMIT_OUTCOME", "skriving av privat tilstand"),
           )
           stage = next(
               (label for variable, label in stages if os.environ.get(variable) == "failure"),
@@ -350,13 +351,36 @@ jobs:
           try:
               status = json.loads(Path("runtime/state/_status.json").read_text(encoding="utf-8"))
               errors = status.get("errors") if isinstance(status, dict) else None
-              if stage in {"kildekontroll", "helsekontroll"} and isinstance(errors, dict) and errors:
-                  reportable = reportable_failures(status)
+              if (stage == "kildekontroll" and os.environ.get("SOURCE_DEGRADED") == "true"
+                      and isinstance(errors, dict) and errors):
+                  import subprocess
+                  result = subprocess.run(
+                      ["python", "-m", "watchtower", "status",
+                       "--config", "runtime/config/watchtower.toml",
+                       "--state-dir", "runtime/state", "--redact-output"],
+                      capture_output=True, text=True, timeout=40,
+                  )
+                  summary = re.fullmatch(
+                      r"WATCHTOWER STATUS NEEDS ATTENTION; "
+                      r"enabled_sources=(\d+) healthy=(\d+) late=(\d+) errors=(\d+) "
+                      r"not_started=(\d+) coverage_limited=(\d+) "
+                      r"pending_batches=(\d+) pending_delivery=(\d+)",
+                      result.stdout.strip(),
+                  )
+                  if result.returncode != 2 or not summary:
+                      raise ValueError("Unclassified source health failure")
+                  enabled, healthy, errors_late, errors_count, not_started, _, batches, delivery = (
+                      int(value) for value in summary.groups()
+                  )
+                  if (not errors_count or errors_late or not_started or batches or delivery
+                          or healthy + errors_count != enabled):
+                      raise ValueError("Unexplained or additional source health failure")
                   previous_path = Path("/tmp/watchtower-status-before.json")
                   previous = (
                       json.loads(previous_path.read_text(encoding="utf-8"))
                       if previous_path.exists() else {}
                   )
+                  reportable = reportable_failures(previous, status)
                   from datetime import datetime, timezone
                   overdue = reportable_escalations(
                       previous, status, now=datetime.now(timezone.utc).isoformat()
