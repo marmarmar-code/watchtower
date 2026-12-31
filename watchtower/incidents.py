@@ -6,21 +6,23 @@ DEFAULT_FAILURE_THRESHOLD = 2
 
 
 def reportable_failures(
-    status: Mapping[str, object],
-    *,
+    before: Mapping[str, object], current: Mapping[str, object], *,
     threshold: int = DEFAULT_FAILURE_THRESHOLD,
 ) -> tuple[str, ...]:
-    """Return source IDs that have just crossed the operational alert threshold."""
+    """Return source IDs newly crossing the operational alert threshold."""
     if threshold < 1:
         raise ValueError("failure threshold must be positive")
-    errors = status.get("errors", {})
-    streaks = status.get("error_streaks", {})
-    if not isinstance(errors, dict) or not isinstance(streaks, dict):
+    errors = current.get("errors", {})
+    previous_streaks = before.get("error_streaks", {})
+    streaks = current.get("error_streaks", {})
+    if not all(isinstance(value, dict) for value in (errors, previous_streaks, streaks)):
         return ()
     return tuple(sorted(
         source_id
         for source_id in errors
-        if streaks.get(source_id) == threshold
+        if type(previous_streaks.get(source_id, 0)) is int
+        and type(streaks.get(source_id)) is int
+        and previous_streaks.get(source_id, 0) < threshold <= streaks[source_id]
     ))
 
 
@@ -117,24 +119,27 @@ def reportable_escalations(
     since = current.get("error_since", {})
     previous_streaks = before.get("error_streaks", {})
     current_streaks = current.get("error_streaks", {})
-    previous_time = before.get("last_run_at")
+    previous_failed_at = before.get("error_last_failed_at", {})
+    current_failed_at = current.get("error_last_failed_at", {})
     if not all(isinstance(data, dict) for data in (
-        errors, since, previous_streaks, current_streaks
+        errors, since, previous_streaks, current_streaks, previous_failed_at, current_failed_at
     )):
         return ()
-    try:
-        at = datetime.fromisoformat(now.replace("Z", "+00:00"))
-        older = datetime.fromisoformat(str(previous_time).replace("Z", "+00:00"))
-        if at.tzinfo is None or older.tzinfo is None:
-            return ()
-        at, older = at.astimezone(timezone.utc), older.astimezone(timezone.utc)
-    except (ValueError, TypeError):
-        return ()
+
+    def timestamp(value):
+        if not isinstance(value, str):
+            return None
+        try:
+            result = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            return result.astimezone(timezone.utc) if result.tzinfo is not None else None
+        except ValueError:
+            return None
+
     cutoff = timedelta(hours=after_hours)
     result = []
     for source in errors:
-        # Only escalate after an actual failed recheck. A scheduler tick with
-        # no due sources must never repeat the same Slack escalation.
+        # Compare actual failures, not scheduler ticks or successful polls of
+        # other sources. The last failed time survives a skipped retry.
         prev_count = previous_streaks.get(source, 0)
         now_count = current_streaks.get(source, 0)
         if (
@@ -142,12 +147,12 @@ def reportable_escalations(
             or now_count <= prev_count
         ):
             continue
-        stamp = since.get(source)
-        try:
-            started = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
-            if started.tzinfo is None:
-                continue
-        except (ValueError, TypeError, AttributeError):
+        started = timestamp(since.get(source))
+        # Legacy states have no per-source failed time. Use the old comparison
+        # once, rather than re-alerting for every already-old incident.
+        older = timestamp(previous_failed_at.get(source, before.get("last_run_at")))
+        at = timestamp(current_failed_at.get(source, now))
+        if started is None or older is None or at is None:
             continue
         if older - started < cutoff <= at - started:
             result.append(source)

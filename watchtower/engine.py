@@ -93,7 +93,7 @@ SOURCE_TYPES: dict[str, type[Source]] = {
     "patentstyret": PatentstyretSource,
 }
 
-_STATUS_FIELDS = ("checked_sources", "baselined_sources", "alerts", "errors", "error_streaks", "warnings", "retry_after", "error_since", "recovery_gaps", "historical_gap_windows")
+_STATUS_FIELDS = ("checked_sources", "baselined_sources", "alerts", "errors", "error_streaks", "warnings", "retry_after", "error_since", "error_last_failed_at", "recovery_gaps", "historical_gap_windows")
 _LAST_CHECKED_FIELD = "last_checked_at"
 DEFAULT_SOURCE_INTERVAL_MINUTES = 60
 MAX_DETAILED_ALERTS_PER_RUN = 32
@@ -414,6 +414,16 @@ def run(
         key: value for key, value in previous_since.items()
         if key in enabled_ids and key in errors
     }
+    previous_failed_at = previous_status.get("error_last_failed_at", {})
+    if not isinstance(previous_failed_at, dict) or any(
+        not isinstance(key, str) or not isinstance(value, str)
+        for key, value in previous_failed_at.items()
+    ):
+        raise ValueError("invalid private last failed poll times")
+    error_last_failed_at = {
+        key: value for key, value in previous_failed_at.items()
+        if key in enabled_ids and key in errors
+    }
     warnings: dict[str, list[str]] = {}
     recovery_gaps: dict[str, int] = {}
     # Preserve evidence of historical gaps beyond the one-run notification.
@@ -540,6 +550,7 @@ def run(
             error_streaks.pop(source_config.id, None)
             retry_after.pop(source_config.id, None)
             error_since.pop(source_config.id, None)
+            error_last_failed_at.pop(source_config.id, None)
             warnings.pop(source_config.id, None)
             if source_warnings:
                 warnings[source_config.id] = source_warnings
@@ -555,6 +566,7 @@ def run(
                 error_streaks[source_config.id] = 1
             errors[source_config.id] = error
             error_since.setdefault(source_config.id, checked_at)
+            error_last_failed_at[source_config.id] = checked_at
             deadline = started_at + timedelta(minutes=failure_retry_minutes(
                 error_streaks[source_config.id], source_interval_minutes(source_config)
             ))
@@ -576,6 +588,7 @@ def run(
         "baselined_sources": baselined, "alerts": len(alerts),
         "errors": errors, "error_streaks": error_streaks,
         "retry_after": retry_after, "error_since": error_since,
+        "error_last_failed_at": error_last_failed_at,
         "recovery_gaps": recovery_gaps, "historical_gap_windows": historical_gaps, "warnings": warnings,
     }
     if alerts:
