@@ -1,4 +1,5 @@
 import bz2
+from datetime import date
 import copy
 import io
 import json
@@ -189,6 +190,38 @@ class LawGazetteTests(unittest.TestCase):
             with self.assertRaises(SourceError):s.read_records()
             r.close.assert_called_once()
             self.assertFalse(s.get.call_args.kwargs['allow_redirects'])
+
+    def test_confirmed_empty_new_year_then_first_announcement(self):
+        year=date.today().year
+        s=src();install(s,[member(year=year-1)],year=year-1)
+        old,_=poll(s)
+        out=io.BytesIO()
+        with tarfile.open(fileobj=out,mode='w',format=tarfile.USTAR_FORMAT) as tar:
+            directory=tarfile.TarInfo(f'lti/{year}')
+            directory.type=tarfile.DIRTYPE;tar.addfile(directory)
+        empty=bz2.compress(out.getvalue())
+        def empty_poll(previous):
+            s.get=Mock(side_effect=[response(listing(empty,year)),response(empty)]*2)
+            return poll(s,previous)
+        new,alerts=empty_poll(old)
+        self.assertEqual([],alerts)
+        self.assertEqual({},new['source_state']['records']['rows'])
+        self.assertEqual(year,new['source_state']['records']['latest_year'])
+        self.assertEqual(old['seen'],new['seen'])
+        again,alerts=empty_poll(new)
+        self.assertEqual([],alerts);self.assertEqual(new,again)
+        install(s,[member(year=year-1)],year=year-1)
+        with self.assertRaisesRegex(SourceError,'year regressed'):poll(s,new)
+        install(s,[member(year=year)],year=year)
+        populated,alerts=poll(s,new)
+        self.assertEqual(['added'],[a.item.metadata['event'] for a in alerts])
+        self.assertTrue(set(old['seen'])<=set(populated['seen']))
+        with self.assertRaisesRegex(SourceError,'populated year became empty'):
+            empty_poll(populated)
+        # A schema-valid directory-only archive is not evidence for old years.
+        with self.assertRaises(SourceError):s._archive(empty,year-1)
+        # A memberless archive remains invalid, even in the current year.
+        with self.assertRaises(SourceError):s._archive(archive([]),year)
 
     def test_year_regression_and_no_withdrawal_inference(self):
         s=src();install(s,[member()]);state,_=poll(s)

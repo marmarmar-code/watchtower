@@ -198,8 +198,14 @@ class LawGazetteSource(SnapshotSource):
                     if row['key'] in ids or len(records)>=self.max_archive_records:
                         raise SourceError('Gazette document identity repeats or exceeds bounds')
                     ids.add(row['key']);records.append(row)
-            if not records or any(expanded[end:]):
-                raise SourceError('Gazette archive is empty or has unexpected trailing content')
+            if any(expanded[end:]):
+                raise SourceError('Gazette archive has unexpected trailing content')
+            # The publisher creates a directory-only annual archive before
+            # the first announcement. Require the explicit current-year
+            # directory, not a memberless tar or an empty older archive.
+            if not records and not (year == date.today().year
+                                    and names in ({f'lti/{year}'}, {'lti', f'lti/{year}'})):
+                raise SourceError('Gazette archive is unexpectedly empty')
             return sorted(records,key=lambda r:r['key'])
         except (OSError,EOFError,tarfile.TarError) as exc:
             raise SourceError('Gazette archive is malformed') from exc
@@ -218,18 +224,30 @@ class LawGazetteSource(SnapshotSource):
         if first!=second:
             raise SourceError('Gazette archive selection or documents changed between complete reads')
         rows=[r for r in first[1] if r['document_type'] in self.document_types]
-        if not rows or len(rows)>self.max_records:
+        self._latest_year=first[0][0][0]
+        self._empty_years={year for year,_,_,_ in first[0]}-{r['archive_year'] for r in first[1]}
+        if (not rows and first[1]) or len(rows)>self.max_records:
             raise SourceError('Gazette document selection is empty or exceeds max_records')
         return rows
 
     def fetch_with_state(self,previous):
-        items=super().fetch_with_state(previous)
         stored=((previous or {}).get('source_state') or {}).get('records',{})
-        if stored.get('scope')==self.scope and stored.get('rows'):
-            before=max(v['row']['archive_year'] for v in stored['rows'].values())
-            after=max(v['row']['archive_year'] for v in self._next['rows'].values())
-            if after<before:
+        # read_records performs two complete, matching archive reads and
+        # only permits a structurally explicit empty new-year archive.
+        original_allow_empty=self.allow_empty
+        try:
+            self.allow_empty=True
+            items=super().fetch_with_state(previous)
+        finally:
+            self.allow_empty=original_allow_empty
+        if stored.get('scope')==self.scope:
+            prior_years={v['row']['archive_year'] for v in stored.get('rows',{}).values()}
+            before=max(prior_years | {stored.get('latest_year',0)})
+            if self._latest_year<before:
                 raise SourceError('Gazette latest selected year regressed; previous state preserved')
+            if prior_years & self._empty_years:
+                raise SourceError('Gazette previously populated year became empty; previous state preserved')
+        self._next['latest_year']=self._latest_year
         return items
 
     def describe_change(self,name,before,after):
