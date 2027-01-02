@@ -38,9 +38,14 @@ class HoyesterettSource(Source):
             response = self.get(url)
             soup = BeautifulSoup(response.text, "html.parser")
             title_node = soup.find("h1")
-            title = " ".join(title_node.stripped_strings) if title_node else ref
-            main = soup.find("main") or soup.find("article") or soup.body
-            text = " ".join(main.stripped_strings) if main else title
+            title = " ".join(title_node.stripped_strings) if title_node else ""
+            main = soup.find("main") or soup.find("article")
+            text = " ".join(main.stripped_strings) if main else ""
+            # A successful HTTP status alone does not establish that the
+            # requested judgment is present. Never mark a placeholder or
+            # wrong decision as seen: this source only reopens unknown IDs.
+            if not title or ref not in {m.group(0).upper() for m in HR_RE.finditer(text)}:
+                raise SourceError("domstol.no decision page did not confirm its reference")
             out.append(Item(
                 source_id=self.config.id,
                 key=ref,
@@ -57,12 +62,16 @@ class HoyesterettSource(Source):
         urls: set[str] = set()
         local = _local(root.tag)
         if local == "sitemapindex":
-            sitemap_locs = [_element_text(node) for node in root.iter() if _local(node.tag) == "loc"]
-            for child_url in sitemap_locs[:100]:
-                if child_url:
-                    urls.update(_locs(self._xml(child_url)))
+            sitemap_locs = _locs(root, "sitemap")
+            if len(sitemap_locs) > 100:
+                raise SourceError("domstol.no sitemap index exceeds discovery limit")
+            for child_url in sitemap_locs:
+                child = self._xml(child_url)
+                if _local(child.tag) != "urlset":
+                    raise SourceError("invalid domstol.no child sitemap format")
+                urls.update(_locs(child, "url"))
         elif local == "urlset":
-            urls.update(_locs(root))
+            urls.update(_locs(root, "url"))
         else:
             raise SourceError("unsupported domstol.no sitemap format")
 
@@ -74,6 +83,10 @@ class HoyesterettSource(Source):
             if not match:
                 continue
             ranked.append((int(match.group(1)), int(match.group(2)), match.group(0).upper(), url))
+        if not ranked:
+            # The site maintains a historical archive. Its sitemap should
+            # contain decisions even on a day with no newly published ones.
+            raise SourceError("domstol.no sitemap contained no decision references")
         ranked.sort(reverse=True)
         return ranked
 
@@ -85,11 +98,18 @@ class HoyesterettSource(Source):
             raise SourceError("invalid domstol.no sitemap XML") from exc
 
 
-def _locs(root: ET.Element) -> set[str]:
-    return {
-        text for node in root.iter()
-        if _local(node.tag) == "loc" and (text := _element_text(node))
-    }
+def _locs(root: ET.Element, entry_tag: str) -> list[str]:
+    locs: list[str] = []
+    for entry in root:
+        if _local(entry.tag) != entry_tag:
+            continue
+        values = [_element_text(node) for node in entry if _local(node.tag) == "loc"]
+        if len(values) != 1 or not values[0]:
+            raise SourceError("domstol.no sitemap contains a malformed location")
+        locs.append(values[0])
+    if not locs:
+        raise SourceError("domstol.no sitemap contains no locations")
+    return locs
 
 
 def _local(tag: str) -> str:
