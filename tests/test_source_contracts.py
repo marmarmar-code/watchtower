@@ -140,5 +140,61 @@ class SourceContractTests(unittest.TestCase):
         self.assertIn("Example facts", items[0].text)
 
 
+    def test_hoyesterett_rejects_empty_or_incomplete_discovery(self):
+        decision = "https://www.domstol.no/no/hoyesterett/avgjorelser/avgjorelser-2026/hoyesterett---sivil/HR-2026-123-A/"
+        sitemap = "https://www.domstol.no/sitemap.xml"
+        child = "https://www.domstol.no/child.xml"
+        cases = (
+            {sitemap: "<urlset/>"},
+            {sitemap: "<urlset><url><loc>https://www.domstol.no/no/</loc></url></urlset>"},
+            {sitemap: "<sitemapindex/>"},
+            {sitemap: "<sitemapindex>" + "".join(
+                f"<sitemap><loc>https://www.domstol.no/child-{n}.xml</loc></sitemap>"
+                for n in range(101)
+            ) + "</sitemapindex>"},
+            {sitemap: f"<sitemapindex><sitemap><loc>{child}</loc></sitemap></sitemapindex>",
+             child: f"<html><loc>{decision}</loc></html>"},
+            {sitemap: f"<urlset><url><loc>{decision}</loc></url><url/></urlset>"},
+        )
+        for documents in cases:
+            with self.subTest(documents=documents):
+                source = HoyesterettSource(self.config(kind="hoyesterett"))
+                source.get = lambda url, **kwargs: Response(text=documents[url])
+                with self.assertRaises(SourceError):
+                    source._ranked_decisions(sitemap)
+
+    def test_hoyesterett_accepts_valid_discovery_with_no_new_decisions(self):
+        decision = "https://www.domstol.no/no/hoyesterett/avgjorelser/avgjorelser-2026/hoyesterett---sivil/HR-2026-123-A/"
+        source = HoyesterettSource(self.config(kind="hoyesterett"))
+        source.get = lambda *_args, **_kwargs: Response(
+            text=f'<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url><loc>{decision}</loc></url></urlset>'
+        )
+        self.assertEqual([], source.fetch_with_state({"seen": {"HR-2026-123-A": "old"}}))
+        child = "https://www.domstol.no/child.xml"
+        documents = {
+            "https://www.domstol.no/sitemap.xml":
+                f"<sitemapindex><sitemap><loc>{child}</loc></sitemap></sitemapindex>",
+            child: f"<urlset><url><loc>{decision}</loc></url></urlset>",
+        }
+        source.get = lambda url, **kwargs: Response(text=documents[url])
+        self.assertEqual([], source.fetch_with_state({"seen": {"HR-2026-123-A": "old"}}))
+
+    def test_hoyesterett_rejects_wrong_or_incomplete_detail_page(self):
+        pages = (
+            "<html><body><h1>Service unavailable</h1><main>Try again</main></body></html>",
+            "<html><body><h1>Example decision</h1><main>26. august 2026 HR-2026-456-A Example facts</main></body></html>",
+            "<html><body><h1>Example decision</h1><a>HR-2026-123-A</a><main>Service unavailable</main></body></html>",
+        )
+        for page in pages:
+            with self.subTest(page=page):
+                source = HoyesterettSource(self.config(kind="hoyesterett"))
+                source._ranked_decisions = lambda _url: [
+                    (2026, 123, "HR-2026-123-A", "https://example.test/hr-2026-123-a")
+                ]
+                source.get = lambda *_args, **_kwargs: Response(text=page)
+                with self.assertRaises(SourceError):
+                    source.fetch_with_state({"seen": {"HR-2026-120-A": "old"}})
+
+
 if __name__ == "__main__":
     unittest.main()
